@@ -1,6 +1,9 @@
+using System;
 using System.Collections.Generic;
+using System.Linq;
 using Newtonsoft.Json.Linq;
 using Pomp.Tools;
+using Pomp.Ui;
 
 namespace Pomp.Hosting
 {
@@ -56,16 +59,22 @@ namespace Pomp.Hosting
             },
         };
 
-        /// <summary>What a native chat offers to omp; screen control only where the host can see and operate the desktop.</summary>
-        internal static IReadOnlyList<HostToolDefinition> NativeDefinitions(bool desktop)
+        /// <summary>The user's Ultra worker slots as the model reads them; tasks take them in this order and start over after the last.</summary>
+        internal static string SlotList(IEnumerable<UltraWorkerEntry> slots) => string.Join("; ", slots.Select((slot, index) =>
+            (index + 1) + ". " + (slot.Worker == null ? "automatic"
+                : slot.Worker.StartsWith("agent:", StringComparison.Ordinal) ? "role " + slot.Worker.Substring("agent:".Length)
+                : "model " + slot.Worker.Substring("model:".Length))
+            + (slot.Thinking == null ? "" : ", thinking " + slot.Thinking)));
+
+        /// <summary>
+        /// What a native chat offers to omp; screen control only where the host can see and operate the desktop.
+        /// <paramref name="slots"/> are the Ultra selection's, once the chat has one.
+        /// </summary>
+        internal static IReadOnlyList<HostToolDefinition> NativeDefinitions(bool desktop, IReadOnlyList<UltraWorkerEntry>? slots = null)
         {
             var start = Delegate();
-            start.Description = "In Ultra, delegate independent assignments. Supply one role name per task in roles (defaults to pomp). A user-selected role takes precedence; a model pin changes only the model. Excess tasks wait. Collect each ID with task_status.";
-            start.Parameters["properties"]!["roles"] = new JObject
-            {
-                ["type"] = "array", ["minItems"] = 1, ["maxItems"] = PompModePolicy.MaxUltraWorkersLimit,
-                ["items"] = new JObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 128 },
-            };
+            start.Description = "In Ultra, delegate independent assignments. The user's worker slots alone decide the agent, model and thinking level. Excess tasks wait. Collect each ID with task_status." +
+                (slots == null ? "" : " The user's worker slots, taken in task order and starting over after the last: " + SlotList(slots) + ".");
             var tools = new List<HostToolDefinition> { start, Status(), Cancel(), Team() };
             if (desktop) tools.Add(Desktop());
             // With tools.commands off every enabled tool is top-level; a discoverable one would have to be found first.

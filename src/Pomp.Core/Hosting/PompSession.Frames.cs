@@ -41,7 +41,11 @@ namespace Pomp.Hosting
             {
                 var origin = _bridge.OriginOf(frame);
                 lock (_stateLock)
+                {
                     if (origin != null && (origin.IsClosed || !ReferenceEquals(origin, _epochConnection))) return;
+                    // Each omp process counts its messages from msg-0. The bubbles of the one before a restart are still shown.
+                    if (frame.Json.GetString("messageId") is string id) frame.Json["messageId"] = "e" + _engineEpoch.ToString(CultureInfo.InvariantCulture) + "-" + id;
+                }
             }
             try
             {
@@ -844,6 +848,11 @@ namespace Pomp.Hosting
                     return;
                 }
 
+                if (turn.Refusal is string refusal)
+                {
+                    status = "error";
+                    error = new UiErrorInfo { Code = "connection_lost", Message = refusal };
+                }
                 // The connection can end during preflight, even before turnStarted. Recover under
                 // the same lock as turn removal, and never infer refusal from an unanswered write.
                 if (status == "error" && (!turn.Submitted || rejected) && error != null)
@@ -912,9 +921,11 @@ namespace Pomp.Hosting
                 // Pause before releasing the state lock: an idle refresh must not dispatch behind a failed turn.
                 if (status != "completed")
                 {
+                    var keepSignedOut = _queuePaused && _queueReason == AcpSignedOut && status == "aborted";
                     _queuePaused = true;
-                    _queueReason = status == "aborted" ? PompLanguage.Pick("응답이 중지됐어요.", "Turn aborted.") :
-                        error?.Code == "queue_rejected" ? error.Message : PompLanguage.Pick("응답에 오류가 발생했어요.", "Turn failed.");
+                    if (!keepSignedOut)
+                        _queueReason = status == "aborted" ? PompLanguage.Pick("응답이 중지됐어요.", "Turn aborted.") :
+                            error?.Code == "queue_rejected" ? error.Message : PompLanguage.Pick("응답에 오류가 발생했어요.", "Turn failed.");
                 }
                 history = turn.History; runId = turn.RunId;
                 if (turn.Relays.Count > 0) { relays = turn.Relays.ToList(); answer = team == null ? turn.FinalText : turn.TeamReplies?.ToString(); }
@@ -1451,7 +1462,7 @@ namespace Pomp.Hosting
                         var policy = ModePolicy;
                         var wasDefault = _acpMode.DefaultPersistent;
                         var nextDuration = _acpMode.DurationMinutes is int d ? Math.Min(d, policy.MaxMinutes) : (int?)null;
-                        var nextWorkers = _acpMode.Mode == "ultra"
+                        var nextWorkers = _acpMode.HasUltra
                             ? UltraWorkersOrDefault(_acpMode.UltraWorkers, _acpMode.UltraWorker, _acpMode.UltraThinking, policy.MaxUltraWorkers)
                             : null;
                         _acpMode = new PompModePayload
@@ -1459,7 +1470,7 @@ namespace Pomp.Hosting
                             Mode = _acpMode.Mode, PersistentAvailable = _acpMode.PersistentAvailable, UltraAvailable = _acpMode.UltraAvailable,
                             PersistentManaged = _acpMode.PersistentManaged, UltraManaged = _acpMode.UltraManaged,
                             Confirm = policy.Confirm, MaxMinutes = policy.MaxMinutes, TokenLimit = policy.TokenLimit,
-                            DurationMinutes = _acpMode.Mode == "persistent" ? nextDuration ?? policy.MaxMinutes : null,
+                            DurationMinutes = _acpMode.HasPersistent ? nextDuration ?? policy.MaxMinutes : null,
                             PersistentThinking = _acpMode.PersistentThinking, UltraWorker = nextWorkers?[0].Worker ?? _acpMode.UltraWorker, UltraThinking = nextWorkers?[0].Thinking ?? _acpMode.UltraThinking,
                             UltraWorkers = nextWorkers, MaxUltraWorkers = policy.MaxUltraWorkers,
                             Phase = _acpMode.Phase, StartedAt = _acpMode.StartedAt, Deadline = _acpMode.Deadline, Tokens = _acpMode.Tokens,
@@ -2051,6 +2062,7 @@ namespace Pomp.Hosting
             public string? ClientMessageId { get; }
             public bool Submitted { get; set; }
             public bool RestoreDraft { get; set; }
+            public string? Refusal { get; set; }
             public long Generation { get; set; }
             public QueuedChat? Reserved { get; set; }
             public string? SubmittedText { get; set; }

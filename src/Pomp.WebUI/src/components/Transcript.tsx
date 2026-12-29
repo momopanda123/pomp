@@ -26,6 +26,10 @@ import { reportStatus } from '../statusBar';
 import { isMenuHandled, markMenuHandled, selectedTextIn, useContextMenu, type ContextMenuItem } from './ContextMenu';
 import { ChatNames, useChatNames } from './ChatNames';
 
+/** omp's name of the tool, or the one an ACP agent gives it on POMP's MCP server (`mcp_pomp-vs_…`, `pomp-vs: …`). */
+const ACP_CASE_FEEDBACK = /(?:^|[:/._\s])(?:mcp_+)?pomp[-_]vs[_:/. ]+present_case_feedback$/i;
+const isCaseFeedbackTool = (name: string) => name === 'present_case_feedback' || ACP_CASE_FEEDBACK.test(name);
+
 interface ItemViewProps {
   root?: string; sessionId?: string; controlsEnabled?: boolean;
   item: TranscriptItem;
@@ -46,7 +50,7 @@ const ItemView = memo(function ItemView({ item, teamId, hasRelayResult, canRetry
       return <TeamMessage item={item} />;
     case 'tool': {
       // Cases the assistant presented appear as cards in its reply, in place of the plain tool row.
-      const proposalId = item.toolName === 'present_case_feedback' && item.state === 'done' && !item.isError ? caseProposalId(item.resultText) : null;
+      const proposalId = isCaseFeedbackTool(item.toolName) && item.state === 'done' && !item.isError ? caseProposalId(item.resultText) : null;
       return proposalId ? <CaseCards proposalId={proposalId} root={root} sessionId={sessionId} /> : <ToolCard item={item} sessionId={sessionId} controlsEnabled={controlsEnabled} />;
     }
     case 'notice':

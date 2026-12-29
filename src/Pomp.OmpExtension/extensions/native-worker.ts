@@ -39,6 +39,8 @@ export default function nativeWorker(pi: ExtensionAPI): void {
 				return { block: true, reason: "This POMP worker is read-only: this `lsp` action can change files." };
 		}
 	});
+	// eval's `agent()` and `workpool()` start subagents without a `task` call.
+	pi.on("before_subagent_spawn", () => ({ block: true, reason: "A POMP worker does not delegate: do the assignment yourself." }));
 	pi.registerCommand("pomp-native-worker", {
 		description: "Apply the POMP worker's tool selection before its first prompt",
 		handler: async (args, ctx) => {

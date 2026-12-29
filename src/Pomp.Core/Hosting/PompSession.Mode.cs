@@ -72,8 +72,33 @@ namespace Pomp.Hosting
             PostSessionInfo(updated);
         }
 
-        private bool ModeBusyLocked() => ChatRunBusyLocked() || _info.HasPendingAsyncWork || _chatQueue.Count != 0 ||
+        private bool ModeBusyLocked() => _chatQueue.Count != 0 || BusyBesidesQueueLocked();
+
+        private bool BusyBesidesQueueLocked() => ChatRunBusyLocked() || _info.HasPendingAsyncWork ||
             _pendingSessionChange != null || _sessionSwitchUncertain || _recoveryStatus != "ready" || Volatile.Read(ref _workspaceSwitching) != 0;
+
+        /// <summary>
+        /// Like <see cref="ModeBusyLocked"/>, but a lost Antigravity CLI or a sign-out does not trap the conversation behind its own paused
+        /// queue: another model can be chosen, and what waits stays paused until the user resumes it.
+        /// </summary>
+        private bool CanSwitchWithPausedQueueLocked() => !IsAcp && _queuePaused &&
+            ((AcpSelected && _acpClient == null) ||
+             (_chatQueue.Count > 0 && _chatQueue.TrueForAll(item => item.Recipient.Antigravity && LostRecipientLocked(item.Recipient) != null)));
+
+        private bool ModelSwitchBusyLocked() => CanSwitchWithPausedQueueLocked() ? BusyBesidesQueueLocked() : ModeBusyLocked();
+
+        /// <summary>
+        /// Whether the chat model must stay: also during a goal run, which was confirmed for that model. Not called under the state lock,
+        /// because the runner cancels its follow-up under its own lock.
+        /// </summary>
+        private bool ModelSwitchBusy()
+        {
+            if (_goalRunner.IsExecuting) return true;
+            lock (_stateLock) return ModelSwitchBusyLocked();
+        }
+
+        /// <summary>The selection of the model this conversation talks to now.</summary>
+        private PompModePayload? ChatModeLocked => IsAcp || AcpSelected ? _acpMode : _info.Mode;
 
         private static string ModeBusyMessage => PompLanguage.Pick("현재 대화의 작업이 끝난 뒤 다시 시도하세요.", "Wait until the current conversation is idle.");
         private static string ModeChangedMessage => PompLanguage.Pick("대화나 모델이 바뀌었어요. 다시 시도하세요.", "The conversation or model changed. Try again.");
@@ -81,7 +106,7 @@ namespace Pomp.Hosting
 
         private static bool NormalizeUltraWorkers(SessionModePayload request, bool acp, int maxUltraWorkers)
         {
-            if (request.Mode != "ultra")
+            if (!request.HasUltra)
                 return request.UltraWorkers == null && request.UltraWorker == null && request.UltraThinking == null;
             var workers = request.UltraWorkers;
             if (workers != null && (workers.Count == 0 || workers.Count > maxUltraWorkers)) return false;
@@ -106,19 +131,19 @@ namespace Pomp.Hosting
                 var connection = _epochConnection;
                 var acp = IsAcp || AcpSelected;
                 var mode = acp ? _acpMode : _info.Mode;
-                if (string.IsNullOrWhiteSpace(request.RequestId) || request.Mode is not ("normal" or "persistent" or "ultra") ||
-                    (request.PersistentThinking is string level && (request.Mode != "persistent" || (level != "auto" && !ValidThinkingLevel(level, acp)))) ||
+                if (string.IsNullOrWhiteSpace(request.RequestId) || !PompModes.IsKnown(request.Mode) ||
+                    (request.PersistentThinking is string level && (!request.HasPersistent || (level != "auto" && !ValidThinkingLevel(level, acp)))) ||
                     !NormalizeUltraWorkers(request, acp, ModePolicy.MaxUltraWorkers))
                     result.Error = PompLanguage.Pick("잘못된 추론 모드 요청이에요.", "Invalid reasoning mode request.");
                 else if (acp ? _acpClient == null : connection == null || connection.IsClosed || _bridge.State != BridgeState.Running)
                     result.Error = PompLanguage.Pick("POMP가 연결되지 않았어요.", "POMP is not connected.");
                 else if (request.SessionId != null && request.SessionId != _info.SessionId) result.Error = ModeChangedMessage;
-                else if (request.RestoreMode != null && (request.Mode != "persistent" || request.RestoreMode is not ("normal" or "ultra") ||
+                else if (request.RestoreMode != null && (!request.HasPersistent || request.RestoreMode is not ("normal" or "ultra") ||
                     request.RestoreMode != mode?.Mode)) result.Error = ModeChangedMessage;
-                else if (_modeRequestPending || ModeBusyLocked()) result.Error = ModeBusyMessage;
-                else if (request.Mode == "persistent" && mode is { Mode: "persistent", Phase: "expired" or "limited" })
+                else if (_modeRequestPending || _pendingModelSwitches > 0 || ModeBusyLocked()) result.Error = ModeBusyMessage;
+                else if (request.HasPersistent && mode is { HasPersistent: true, Phase: "expired" or "limited" })
                     result.Error = PompLanguage.Pick("Persistent를 끈 다음 다시 켜세요.", "Turn Persistent off and then back on.");
-                else if (mode == null || (request.Mode == "persistent" && !mode.PersistentAvailable) || (request.Mode == "ultra" && !mode.UltraAvailable))
+                else if (mode == null || (request.HasPersistent && !mode.PersistentAvailable) || (request.HasUltra && !mode.UltraAvailable))
                     result.Error = ModeUnavailableMessage;
                 else if (acp)
                 {
@@ -149,7 +174,7 @@ namespace Pomp.Hosting
             // Read policy at dispatch, not when the user opened the editor or the command was queued.
             var limit = ModePolicy.MaxMinutes;
             if (request.MaxMinutes is JToken maxMinutes &&
-                (request.Mode != "persistent" || PositiveInteger(maxMinutes) is not long requested || requested > limit))
+                (!request.HasPersistent || PositiveInteger(maxMinutes) is not long requested || requested > limit))
                 throw new InvalidOperationException(PompLanguage.Pick("시간 제한: 1~{0}분", "Time limit: 1–{0} min", limit));
             SessionInfoPayload original;
             lock (_stateLock)
@@ -184,12 +209,12 @@ namespace Pomp.Hosting
 
         // The host run owns restoration after an admitted agent turn, including background work and Stop. A rejected or entirely
         // local command starts no run that ends. Undo it on the same command queue.
-        private async Task SendOneShotAsync(ChatSendPayload send, long generation, string? session, bool wasBusy)
+        private async Task SendOneShotAsync(ChatSendPayload send, long generation, string? session, bool wasBusy, Recipient recipient)
         {
             bool invalid;
             lock (_stateLock)
                 invalid = wasBusy || ModeBusyLocked() || generation != _chatStopGeneration ||
-                    (_acpMode ?? _info.Mode)?.Mode != "persistent" || _oneShotRestore != send.RestoreMode;
+                    (_acpMode ?? _info.Mode)?.HasPersistent != true || _oneShotRestore != send.RestoreMode;
             var accepted = false;
             try
             {
@@ -199,7 +224,7 @@ namespace Pomp.Hosting
                         Message = PompLanguage.Pick("현재 대화가 유휴 상태이고 Persistent가 활성화되어 있어야 해요.", "A Persistent task needs an idle, active Persistent conversation.") }, UiDelivery.State);
                     return;
                 }
-                accepted = await HandleChatSendAsync(send, generation, expectedSession: session, bypassQueue: true).ConfigureAwait(false);
+                accepted = await HandleChatSendAsync(send, generation, recipient, expectedSession: session, bypassQueue: true).ConfigureAwait(false);
             }
             finally
             {

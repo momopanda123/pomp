@@ -48,12 +48,13 @@ namespace Pomp.Hosting
             throw StaleBubble();
         }
 
-        private JArray SaveAcpPrefix(string root, string session, AcpBubble target, string action)
+        private (JArray Turns, List<AcpRelay> Relays) SaveAcpPrefix(string root, string session, AcpBubble target, string action)
         {
             var selected = _acpTranscript.IndexOf(target.Exchange);
             if (selected < 0) throw StaleBubble();
             var prefix = new Stack<JObject>();
             var remaining = AcpPrefixBytes - 2048;
+            var oldest = selected + 1;
             for (var i = selected; i >= 0; i--)
             {
                 var exchange = _acpTranscript[i];
@@ -69,6 +70,7 @@ namespace Pomp.Hosting
                     break;
                 }
                 prefix.Push(record);
+                oldest = i;
             }
             var retained = new JArray(prefix);
             var file = AcpPrefixPath(root, session);
@@ -78,7 +80,18 @@ namespace Pomp.Hosting
                 var content = new JObject { ["sessionId"] = session, ["turns"] = retained }.ToString(Formatting.None);
                 AtomicFile.WriteAllText(file, content);
             }
-            return retained;
+            var earlier = _acpTranscript.Take(selected).Sum(AcpUsers);
+            var users = earlier + AcpUsers(target.Exchange, KeepAcpMessages(target, action));
+            // A fork ends with its message; what went to another tab after that is not part of it. An unsent message does not count,
+            // so what came before it cannot be told from what came after: keep both.
+            return (retained, AcpRelaysBefore(users, oldest > selected ? 0 : _acpTranscript.Take(oldest).Sum(AcpUsers), includeLast: action != "fork" || target.Exchange.Unsent));
+        }
+
+        /// <summary>The state of the MCP files; null when it cannot be told.</summary>
+        private static string? McpHash(NativeMcpConfig files)
+        {
+            try { return files.SnapshotHash(); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is InvalidOperationException) { return null; }
         }
 
         private async Task<string?> ChangeAcpBranchAsync(OmpConnection? connection, string source, string role, string entry, string action,
@@ -99,14 +112,42 @@ namespace Pomp.Hosting
             AcpClient? client = null;
             AcpMcpServer? mcp = null;
             var installed = false;
+            // An Antigravity chat's selection, once omp is asked to open the branch: it must outlive a failure after that.
+            (ModelInfoPayload Model, string? Thinking, PompModePayload Mode)? selected = null;
+            NativeMcpConfig? mcpFiles = null;
+            string? mcpHash = null;
+            IReadOnlyList<JObject> McpServers(bool allowHttp, bool allowSse)
+            {
+                try
+                {
+                    mcpFiles = McpFiles();
+                    // One state of the files: what this CLI starts with is what a later edit is compared to.
+                    lock (ToolResourceFiles.Gate)
+                    {
+                        mcpHash = McpHash(mcpFiles);
+                        return mcpFiles.AcpDescriptors(allowHttp, allowSse);
+                    }
+                }
+                catch { return Array.Empty<JObject>(); }
+            }
             try
             {
                 CheckMessageActionIdle(currentLocked);
                 RequireAcpWorkspace(root);
                 if (IsAcp) CurrentAcpRole(); else if (_partner.Kind != "team") SelectedAcpPartner();
+                PompModePayload? mode;
+                PompModePayload selection;
+                long signOuts;
                 lock (_stateLock)
-                    if (!IsAcp && _info.Mode?.Mode is "ultra" or "persistent")
+                {
+                    signOuts = _acpSignOuts;
+                    // An Antigravity chat has its own mode; the engine's belongs to its native model. A Persistent run does not move to
+                    // another conversation, so it is refused rather than dropped. Ultra and its worker slots go along.
+                    mode = IsAcp || AcpSelected ? _acpMode : null;
+                    if (mode != null ? mode.HasPersistent : !IsAcp && _info.Mode is { Mode: not "normal" })
                         throw new InvalidOperationException(PompLanguage.Pick("일반 모드에서 다시 시도하세요.", "Switch to Normal mode before branching into Antigravity."));
+                    selection = AcpModeForModel(mode);
+                }
                 var old = _acpClient;
                 var model = old?.Model.Id ?? target?.Exchange.Model;
                 var thinking = old == null ? target?.Exchange.Thinking : old.Thinking;
@@ -123,53 +164,71 @@ namespace Pomp.Hosting
                 client.Update += projection.Update;
                 client.Permission = projection.RequestPermissionAsync;
                 mcp = AcpChatTools(client, root);
-                await client.OpenAsync(root, null, false, mcp, lifetime.Token).ConfigureAwait(false);
+                await client.OpenAsync(root, null, false, mcp, lifetime.Token, extraMcpServers: McpServers).ConfigureAwait(false);
                 var id = AcpPrefix + client.SessionId;
                 if (id.Length > 256 || id.Any(char.IsControl) || id == source || client.SessionId == old?.SessionId) throw StaleBubble();
                 await ConfigureAcpModelAsync(client, null, model, lifetime.Token).ConfigureAwait(false);
                 if (thinking != null && client.Thinking != thinking) await client.SetThinkingAsync(thinking, lifetime.Token).ConfigureAwait(false);
                 if (client.Model.Id != model || client.Completion.IsCompleted) throw StaleBubble();
+                ValidateAcpUltraWorkers(client, selection.UltraWorkers);
+                lock (_stateLock)
+                {
+                    if (signOuts != _acpSignOuts) throw new InvalidOperationException(AcpSignedOut);
+                    if (mode != null && mode != _acpMode) throw new InvalidOperationException(ModeChangedMessage);
+                }
                 CheckMessageActionIdle(currentLocked);
                 RequireAcpWorkspace(root);
 
                 string next;
                 JArray? records = null;
+                List<AcpRelay>? relays = null;
                 if (IsAcp)
                 {
                     next = id;
-                    records = SaveAcpPrefix(root, next, target!, action);
+                    (records, relays) = SaveAcpPrefix(root, next, target!, action);
                     CopyBasketChoices(root, source, next);
                 }
                 else
                 {
                     await RevokeComputerForAcpAsync().ConfigureAwait(false);
-                    var changed = await ChangeAtMessageAsync(connection!, source, role, entry, action, root, epoch, currentLocked, target).ConfigureAwait(false);
+                    if (mode != null) selected = (client.Model, client.Thinking, selection);
+                    // Asked under _stateLock, up to the moment omp is told to fork.
+                    var changed = await ChangeAtMessageAsync(connection!, source, role, entry, action, root, epoch,
+                        () => signOuts == _acpSignOuts && currentLocked(), target).ConfigureAwait(false);
                     rewind ??= changed;
                     next = ConversationId ?? throw StaleBubble();
                 }
 
-                var meter = new AcpMeter(client, mcp, PreviewAcpBrief(client, next, AcpMode()), replayed: false, resumed: false);
+                var meter = new AcpMeter(client, mcp, PreviewAcpBrief(client, next, selection), replayed: false, resumed: false);
                 CancellationTokenSource? previous = null;
                 AcpMcpServer? oldMcp = null;
+                AcpBtw? sideQuestion = null;
                 lock (_stateLock)
                 {
                     lifetime.Token.ThrowIfCancellationRequested();
+                    if (signOuts != _acpSignOuts) throw new InvalidOperationException(AcpSignedOut);
                     if (IsAcp)
                     {
                         if (!currentLocked() || ModeBusyLocked()) throw StaleBubble();
                         previous = _epoch;
                         _epoch = new CancellationTokenSource();
                         epoch = _epoch.Token;
+                        sideQuestion = DetachAcpBtwLocked();
                         oldMcp = _acpMcp;
                         _newConversationPartner = CopyPartner(_partner);
                         _info = new SessionInfoPayload { WorkingDirectory = root, SessionId = next, RecoveryStatus = "ready" };
+                        // omp keeps its own servers; here the new CLI is all that runs.
+                        _runningMcpFiles = mcpFiles;
+                        _mcpRestartRequired = false;
                         ClearAcpActionsLocked();
+                        foreach (var relay in relays!) { _acpRelays.Add(relay); _acpRelayReplay.Enqueue(relay); }
                     }
                     else
                     {
                         if (next == source || next != _info.SessionId || !ReferenceEquals(connection, _epochConnection) ||
                             _acpClient != null || _sessionSwitchUncertain || root != _workingDirectory) throw StaleBubble();
                         _acpBoundSession = next;
+                        _acpBoundSignOuts = signOuts;
                         _acpDisplayModel = client.Model;
                         _acpDisplayThinking = client.Thinking;
                         _offerPersistent = false;
@@ -178,7 +237,7 @@ namespace Pomp.Hosting
                         _acpDisplayUsage = meter.Usage(client.ContextState());
                     }
                     _acpResume = default;
-                    ResetAcpModeLocked(client);
+                    ResetAcpModeLocked(client, selection);
                     _acpClient = client;
                     projection.Meter = meter;
                     _acpProjection = projection;
@@ -189,6 +248,7 @@ namespace Pomp.Hosting
                 {
                     RevokeAcpDesktop();
                     Cancel(previous);
+                    CancelAcpBtw(sideQuestion);
                     oldMcp?.Dispose();
                     old?.Dispose();
                     _gate.ResetSession();
@@ -196,18 +256,36 @@ namespace Pomp.Hosting
                     _ui.Post(UiMessageTypes.SessionNewResult, new SessionNewResultPayload { Status = "completed" });
                     ConversationObserved(next);
                     KnowledgeSessionObserved(next);
+                    // Edited since the CLI got its servers. An edit from here on asks for the restart itself.
+                    if (mcpFiles == null || McpHash(mcpFiles) != mcpHash)
+                        lock (_stateLock) if (ReferenceEquals(client, _acpClient)) _mcpRestartRequired = true;
+                    RefreshMcp();
                 }
                 PublishAcpInfo();
-                if (records != null) ShowAcpPrefix(root, next, records, epoch);
+                _providerSetup.Publish();
+                if (records != null)
+                {
+                    if (relays!.Count != 0) SaveAcpRelays();
+                    _ui.Replay(next, () =>
+                    {
+                        ShowAcpPrefix(root, next, records, epoch);
+                        ShowAcpRelays(all: true);
+                    });
+                }
                 NotifyConversationChanged();
                 MonitorAcpAsync(client).Forget(_logger, "Antigravity branch connection");
                 if (retry != null)
                 {
                     retry.Acp = client;
-                    if (!await HandleChatSendAsync(retry.RetrySend(), generation, epoch, next, bypassQueue: true, replay: retry).ConfigureAwait(false))
+                    if (!await HandleChatSendAsync(retry.RetrySend(), generation, new Recipient(true, signOuts), epoch, next, bypassQueue: true, replay: retry).ConfigureAwait(false))
                         throw new InvalidOperationException(PompLanguage.Pick("분기는 열었지만 원래 요청은 보내지 못했어요.", "The branch was opened but the original request was not sent."));
                 }
                 return rewind;
+            }
+            catch when (!installed && selected != null)
+            {
+                KeepAcpSelectionInBranch(source, selected.Value.Model, selected.Value.Thinking, selected.Value.Mode);
+                throw;
             }
             finally
             {

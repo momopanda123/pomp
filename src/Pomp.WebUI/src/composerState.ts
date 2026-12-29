@@ -29,6 +29,8 @@ export interface ComposerState extends ReferenceDraft {
   requestFiles?: DraftRequestFile[];
   /** Captured by an editor command; never substitute the active document for this draft. */
   editorSnapshot?: string;
+  /** A request that went out with a scope came back: it stays without editor context, also when its scope is removed. Later messages follow the switch. */
+  noEditorContext?: boolean;
   /** The next message's recipient belongs to the same conversation as its text and targets. */
   selectedTarget?: SendTarget;
   fileError?: string;
@@ -97,7 +99,7 @@ export function addAttachments(state: ComposerState, incoming: readonly Workspac
  */
 export function applyReferenceEdit(state: ComposerState, edit: ReferenceDraft, composing = state.composing): ComposerState {
   const next = { ...state, text: edit.text, references: edit.references, composing };
-  if (!composing && state.text && !edit.text) next.editorSnapshot = undefined;
+  if (!composing && state.text && !edit.text) next.editorSnapshot = next.noEditorContext = undefined;
   // The policy belongs to the request, not its targets. An IME can temporarily empty the
   // field, and a copied message can be waiting for that same IME to release the caret.
   if (!composing && state.readOnly && !/\S/u.test(edit.text) &&

@@ -38,6 +38,8 @@ namespace Pomp.Hosting
         internal Task RunPlanCommandAsync(UiMessage message, Action<UiMessage> respond)
         {
             var args = message.Payload ?? new JObject();
+            Recipient recipient;
+            lock (_stateLock) recipient = RecipientLocked();
             void Failure(Exception ex)
             {
                 var type = message.Type == UiMessageTypes.AgentPlanPage ? UiMessageTypes.AgentPlanPageResult : UiMessageTypes.AgentPlanResult;
@@ -54,7 +56,7 @@ namespace Pomp.Hosting
                         case UiMessageTypes.AgentPlan: await HandleAgentPlanAsync(args, respond).ConfigureAwait(false); break;
                         case UiMessageTypes.AgentPlanEdit: await HandleAgentPlanEditAsync(args, respond).ConfigureAwait(false); break;
                         case UiMessageTypes.AgentPlanAction:
-                            await HandlePlanActionAsync(args).ConfigureAwait(false);
+                            await HandlePlanActionAsync(args, recipient).ConfigureAwait(false);
                             PostPlanResult(args.GetString("requestId"), null, respond);
                             break;
                         default: throw new ArgumentException("Unknown plan command.");
@@ -89,7 +91,7 @@ namespace Pomp.Hosting
             }
         }
 
-        private async Task HandlePlanActionAsync(JObject args)
+        private async Task HandlePlanActionAsync(JObject args, Recipient recipient)
         {
             var session = args.GetString("sessionId") ?? "";
             RequirePlanEditable(session, whileWorking: true);
@@ -127,8 +129,13 @@ namespace Pomp.Hosting
                 generation = _chatStopGeneration;
                 continuePastPausedQueue = action == "continue" && _queuePaused && !ChatRunBusyLocked();
             }
-            var engineText = action == "continue" && _ui.TryGetStoppedReply(null, out var excerpt) ? PromptDisplay.ContinuePrompt(text, excerpt) : null;
-            var accepted = await HandleChatSendAsync(send, generation, expectedSession: session, bypassQueue: continuePastPausedQueue, engineText: engineText).ConfigureAwait(false);
+            string? engineText = null;
+            if (action == "continue" && _ui.TryGetStoppedReply(null, out var excerpt, out var readOnly))
+            {
+                engineText = PromptDisplay.ContinuePrompt(text, excerpt);
+                send.ReadOnly = readOnly;
+            }
+            var accepted = await HandleChatSendAsync(send, generation, recipient, expectedSession: session, bypassQueue: continuePastPausedQueue, engineText: engineText).ConfigureAwait(false);
             // Busy sends are admitted to this conversation's existing queue instead of starting another turn.
             lock (_stateLock) accepted |= _chatQueue.Any(item => item.Send.ClientMessageId == send.ClientMessageId);
             if (!accepted) throw new InvalidOperationException(PompLanguage.Pick("선택한 대화에 작업 요청을 보내지 못했어요.", "The work request could not be sent to the selected conversation."));

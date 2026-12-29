@@ -101,7 +101,7 @@ namespace Pomp.Hosting
                     Permission = new PermissionRequest
                     {
                         Source = PermissionSource.HostTool, ToolName = ToolName, Kind = action == "get" ? PermissionKind.Other : PermissionKind.FileWrite,
-                        CanRemember = !explicitDecision, RequiresUserDecision = explicitDecision, Target = tag,
+                        CanRemember = !explicitDecision, RequiresUserDecision = false, Target = tag,
                         Title = action == "get" ? PompLanguage.Pick("이 지식을 에이전트에게 보여 줄까요?", "Share this knowledge with the agent?") : PompLanguage.Pick("이 지식을 변경할까요?", "Change this knowledge?"),
                         Message = Preview(),
                     };

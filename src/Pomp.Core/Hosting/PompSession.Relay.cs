@@ -41,6 +41,8 @@ namespace Pomp.Hosting
     {
         public string Id { get; set; } = "";
         public ConversationPartnerPayload Target { get; set; } = new ConversationPartnerPayload();
+        /// <summary>One conversation chosen by its id instead of the partner's current one; <see cref="Target"/> is its partner.</summary>
+        public string? TargetSession { get; set; }
         /// <summary>The message as that tab gets it: no target (the tab's own partner answers), the user's text, files and editor-context choice.</summary>
         public ChatSendPayload Send { get; set; } = new ChatSendPayload();
         /// <summary>An event rule sent it: its turn must not forward again.</summary>
@@ -110,6 +112,9 @@ namespace Pomp.Hosting
 
         /// <summary>Set by the conversation host for each of its conversations; a conversation without one cannot reach another tab.</summary>
         internal IPartnerRelayHost? RelayHost { get; set; }
+
+        /// <summary>Set by the conversation host: an outcome taken from its backlog (workspace, sending conversation) that is not shown here any more goes back.</summary>
+        internal Action<string, string, RelayUpdate>? RelayUndelivered { get; set; }
 
         /// <summary>A message this conversation received from another one changed (it waits, works, ended).</summary>
         internal event EventHandler<RelayChangedEventArgs>? RelayChanged;
@@ -250,10 +255,18 @@ namespace Pomp.Hosting
         /// <summary>
         /// Hands a message for another agent or team to the host. This conversation starts no turn, queues nothing and its engine gets
         /// nothing: the transcript shows the message with its recipient, and later the outcome. False (with the reason told to the page,
-        /// which keeps the draft) when it cannot be sent.
+        /// which keeps the draft) when it cannot be sent. <paramref name="targetSession"/> names one conversation of that partner;
+        /// <paramref name="refused"/> gets the reason instead of the page. <paramref name="currentLocked"/>: whoever asked may still send.
         /// </summary>
-        private bool RelayOut(ChatSendPayload send, ConversationPartnerPayload target, string? queuedItemId)
+        private bool RelayOut(ChatSendPayload send, ConversationPartnerPayload target, string? queuedItemId, string? targetSession = null, Action<string>? refused = null, Func<bool>? currentLocked = null)
         {
+            void Refuse(string reason)
+            {
+                if (refused != null) { refused(reason); return; }
+                if (queuedItemId != null) PauseChatQueue(reason);
+                _ui.Post(UiMessageTypes.Error, new UiErrorInfo { Code = "queue_rejected", ClientMessageId = send.ClientMessageId, Message = reason, Retryable = false }, UiDelivery.State);
+            }
+
             string session, root; IPartnerRelayHost host;
             var relayId = "relay-" + Guid.NewGuid().ToString("N");
             var text = send.Text ?? "";
@@ -286,12 +299,7 @@ namespace Pomp.Hosting
                 if (Pomp.Transport.NdjsonWriter.Encode(RelayRecordCommand(session, record, new string('0', 32))).Length > MaxPromptFrameBytes)
                     throw new InvalidOperationException(PompLanguage.Pick("요청 범위가 너무 커서 전달 기록에 저장할 수 없어요.", "The request scope is too large to preserve in relay history."));
             }
-            catch (Exception ex)
-            {
-                if (queuedItemId != null) PauseChatQueue(ex.Message);
-                _ui.Post(UiMessageTypes.Error, new UiErrorInfo { Code = "queue_rejected", ClientMessageId = send.ClientMessageId, Message = ex.Message, Retryable = false }, UiDelivery.State);
-                return false;
-            }
+            catch (Exception ex) { Refuse(ex.Message); return false; }
 
             // A relay record is larger than a plain prompt. Keep the item until both budgets and the recipient pass.
             if (queuedItemId != null)
@@ -301,6 +309,20 @@ namespace Pomp.Hosting
                     if (_queuePaused || session != _queueSession || _chatQueue.RemoveAll(item => item.Id == queuedItemId) == 0) return false;
                 }
                 PublishChatQueue();
+            }
+            // The admission: from here on the message is sent, and a stop of this conversation comes too late.
+            if (!_ui.Post(UiMessageTypes.ChatRelaySent, new ChatRelaySentPayload
+            {
+                RelayId = relayId, ClientMessageId = string.IsNullOrEmpty(send.ClientMessageId) ? null : send.ClientMessageId, Text = text,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                Attachments = attachments.Count == 0 ? null : attachments.Select(path => new ChatAttachment { Path = path }).ToList(),
+                RequestFiles = PromptDisplay.CopyRequestFiles(send.RequestFiles),
+                Target = CopyPartner(target), Status = "sending", ReadOnly = send.ReadOnly,
+                HasEditorContext = send.CapturedEditorContext != null,
+            }, UiDelivery.Transcript, () => { lock (_stateLock) return _info.SessionId == session && !_sessionSwitchUncertain && currentLocked?.Invoke() != false; }))
+            {
+                Refuse(PompLanguage.Pick("대화 또는 연결이 바뀌어 메시지를 보내지 않았어요.", "The conversation or connection changed; the message was not sent."));
+                return false;
             }
             var fromHook = send.ClientMessageId?.StartsWith(HookMessagePrefix, StringComparison.Ordinal) == true;
             // One run-history entry per relayed message, made here: its status follows the delivery, and a rerun sends it again.
@@ -313,19 +335,11 @@ namespace Pomp.Hosting
             }
             catch (Exception ex) { _logger.Warn("Run history could not be started: " + ex.Message); }
 
-            _ui.Post(UiMessageTypes.ChatRelaySent, new ChatRelaySentPayload
-            {
-                RelayId = relayId, ClientMessageId = string.IsNullOrEmpty(send.ClientMessageId) ? null : send.ClientMessageId, Text = text,
-                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                Attachments = attachments.Count == 0 ? null : attachments.Select(path => new ChatAttachment { Path = path }).ToList(),
-                RequestFiles = PromptDisplay.CopyRequestFiles(send.RequestFiles),
-                Target = CopyPartner(target), Status = "sending", ReadOnly = send.ReadOnly,
-                HasEditorContext = send.CapturedEditorContext != null,
-            });
+            NoteAcpRelay(session, record);
             AddRelayRecord(session, record);
             host.Deliver(this, new PartnerRelay
             {
-                Id = relayId, Target = CopyPartner(target), FromHook = fromHook, SourceSession = session, Root = root, RunId = runId,
+                Id = relayId, Target = CopyPartner(target), TargetSession = targetSession, FromHook = fromHook, SourceSession = session, Root = root, RunId = runId,
                 SourceClientMessageId = send.ClientMessageId,
                 Send = new ChatSendPayload
                 {
@@ -346,17 +360,16 @@ namespace Pomp.Hosting
         /// The host's news about a message this conversation sent. False when this is not that conversation now (or it is still being
         /// restored): the host keeps an outcome until the conversation is shown again.
         /// </summary>
-        internal bool ApplyRelayUpdate(string sourceSession, RelayUpdate update)
-        {
-            lock (_stateLock)
-                if (!RelayReadyLocked(sourceSession)) return false;
-            PostRelayUpdate(sourceSession, update);
-            return true;
-        }
+        internal bool ApplyRelayUpdate(string sourceSession, RelayUpdate update) => PostRelayUpdate(sourceSession, update);
 
-        /// <summary>Shows a relayed message's state or outcome in this conversation, whose current conversation is <paramref name="sourceSession"/>.</summary>
-        private void PostRelayUpdate(string sourceSession, RelayUpdate update)
+        /// <summary>
+        /// Shows a relayed message's state or outcome while <paramref name="sourceSession"/> is this conversation: ready, or with
+        /// <paramref name="restoring"/> being restored right now. False when it is not (any more): the outcome is still to be delivered.
+        /// </summary>
+        private bool PostRelayUpdate(string sourceSession, RelayUpdate update, bool restoring = false)
         {
+            bool Current() { lock (_stateLock) return restoring ? _info.SessionId == sourceSession : RelayReadyLocked(sourceSession); }
+            if (!Current()) return false;
             if (!update.Terminal)
             {
                 if (update.RunId != null && !string.IsNullOrEmpty(update.SessionId))
@@ -365,26 +378,25 @@ namespace Pomp.Hosting
                     catch (Exception ex) { _logger.Warn("Run history could not be saved: " + ex.Message); }
                 }
                 _ui.Post(UiMessageTypes.ChatRelayStatus, new ChatRelayStatusPayload { RelayId = update.RelayId, Status = update.Status,
-                    Detail = update.Detail, SessionId = update.SessionId, ApprovalId = update.ApprovalId }, UiDelivery.Transcript, () =>
-                {
-                    lock (_stateLock) return !update.Superseded && RelayReadyLocked(sourceSession);
-                });
-                return;
+                    Detail = update.Detail, SessionId = update.SessionId, ApprovalId = update.ApprovalId }, UiDelivery.Transcript, () => !update.Superseded && Current());
+                return true;
             }
 
             var text = string.IsNullOrWhiteSpace(update.Text) ? null : update.Text;
-            _ui.Post(UiMessageTypes.ChatRelayResult, new ChatRelayResultPayload
-            {
-                RelayId = update.RelayId, Target = CopyPartner(update.Target), Status = update.Status, Text = text,
-                Truncated = update.Truncated ? true : (bool?)null, Error = update.Error ?? update.Detail, SessionId = update.SessionId,
-                RejectedClientMessageId = update.RejectedClientMessageId,
-            });
-            AddRelayRecord(sourceSession, new JObject
+            var record = new JObject
             {
                 ["kind"] = "result", ["relayId"] = update.RelayId, ["target"] = new JObject { ["kind"] = update.Target.Kind, ["id"] = update.Target.Id },
                 ["status"] = update.Status, ["text"] = text, ["truncated"] = update.Truncated ? true : (bool?)null,
                 ["error"] = update.Error ?? update.Detail, ["sessionId"] = update.SessionId, ["at"] = DateTimeOffset.UtcNow.ToString("O"),
-            });
+            };
+            // The note first: it is kept once, however often the outcome is delivered.
+            if (!NoteAcpRelay(sourceSession, record) || !_ui.Post(UiMessageTypes.ChatRelayResult, new ChatRelayResultPayload
+            {
+                RelayId = update.RelayId, Target = CopyPartner(update.Target), Status = update.Status, Text = text,
+                Truncated = update.Truncated ? true : (bool?)null, Error = update.Error ?? update.Detail, SessionId = update.SessionId,
+                RejectedClientMessageId = update.RejectedClientMessageId,
+            }, UiDelivery.Transcript, Current)) return false;
+            AddRelayRecord(sourceSession, record);
             if (update.RunId != null)
             {
                 try { RunHistory()?.End(update.RunId, update.Status == "done" ? "completed" : update.Status == "stopped" ? "aborted" : "error", update.SessionId); PublishRunHistory(); }
@@ -395,9 +407,20 @@ namespace Pomp.Hosting
             if (update.Target.Kind != "main" && (update.Status == "done" || update.SessionId != null))
             {
                 var done = update.Status == "done"; var team = update.Target.Kind == "team";
-                RaiseHookEvent(team ? (done ? "team.completed" : "team.failed") : (done ? "agent.completed" : "agent.failed"), team ? "team" : "agent", update.Target.Id ?? "",
-                    text ?? (team ? "Team run " : "Agent run ") + (done ? "completed" : update.Status == "stopped" ? "aborted" : "error") + ".", update.RelayId + ":" + update.Status, update.FromHook);
+                // It reads the current conversation: hold it for the check.
+                lock (_stateLock)
+                    if (Current())
+                        RaiseHookEvent(team ? (done ? "team.completed" : "team.failed") : (done ? "agent.completed" : "agent.failed"), team ? "team" : "agent", update.Target.Id ?? "",
+                            text ?? (team ? "Team run " : "Agent run ") + (done ? "completed" : update.Status == "stopped" ? "aborted" : "error") + ".", update.RelayId + ":" + update.Status, update.FromHook);
             }
+            return true;
+        }
+
+        /// <summary>Shows the outcomes the host kept for <paramref name="session"/>; those it cannot show any more go back.</summary>
+        private void DeliverBacklog(IPartnerRelayHost host, string root, string session, bool restoring)
+        {
+            foreach (var update in host.TakeBacklog(root, session))
+                if (!PostRelayUpdate(session, update, restoring)) RelayUndelivered?.Invoke(root, session, update);
         }
 
         /// <summary>Shows the outcomes that arrived while this conversation was not shown.</summary>
@@ -410,7 +433,7 @@ namespace Pomp.Hosting
                 session = _info.SessionId ?? ""; root = _workingDirectory;
                 if (session.Length == 0 || !RelayReadyLocked(session)) return;
             }
-            foreach (var update in host.TakeBacklog(root, session)) PostRelayUpdate(session, update);
+            DeliverBacklog(host, root, session, restoring: false);
         }
 
         private void PublishRestoredRelayStates()
@@ -431,6 +454,7 @@ namespace Pomp.Hosting
 
         private void AddRelayRecord(string session, JObject details)
         {
+            if (IsAcp) return; // No engine keeps this conversation: the note is its record (NoteAcpRelay).
             lock (_stateLock)
             {
                 _relayRecords.Add(new RelayRecord { Session = session, Details = details });
@@ -494,6 +518,54 @@ namespace Pomp.Hosting
             }
             catch (OperationCanceledException) { }
             catch (Exception ex) { _logger.Warn("A relayed message's record was not kept: " + ex.Message); }
+        }
+
+        /// <summary>
+        /// The conversation closes: ends an Antigravity reply that still runs and gives omp the records it does not hold yet, while omp can
+        /// still take them. Waits at most <paramref name="limit"/>. True when omp was given some: it needs its regular end to keep them.
+        /// </summary>
+        private bool FlushRelayRecordsForClose(TimeSpan limit)
+        {
+            OmpConnection? connection;
+            lock (_stateLock)
+            {
+                connection = _epochConnection;
+                if (connection == null || connection.IsClosed || _acpBoundSession == null && !AcpTurnOpenLocked() && !RelayRecordWaitingLocked()) return false;
+            }
+            var given = false;
+            // Not disposed: queued work that outlasts the wait still uses its token.
+            var deadline = new CancellationTokenSource(limit);
+            var token = deadline.Token;
+            // The end of the reply queues follow-up work: from inside the queue, the records go out before it.
+            var flush = _commands.Enqueue(async () =>
+            {
+                if (token.IsCancellationRequested) return;
+                ReleaseAcpSelection();
+                // A reply that was just ending by itself is recorded by its own run, right before its turn closes.
+                while (true)
+                {
+                    lock (_stateLock) if (!AcpTurnOpenLocked()) break;
+                    await Task.Delay(10, token).ConfigureAwait(false);
+                }
+                lock (_stateLock) if (!RelayRecordWaitingLocked()) return;
+                Volatile.Write(ref given, true);
+                await FlushRelayRecordsAsync(connection, token).ConfigureAwait(false);
+            });
+            if (!AsyncUtil.WaitForAsync(flush, limit).GetAwaiter().GetResult())
+                _logger.Warn("Closing the conversation before omp kept its last messages.");
+            Cancel(deadline);
+            return Volatile.Read(ref given);
+        }
+
+        private bool AcpTurnOpenLocked() => _turns.Values.Any(turn => turn.Acp);
+
+        private bool RelayRecordWaitingLocked() => _relayRecords.Any(record => record.Session == _info.SessionId);
+
+        /// <summary>While the conversation closes, omp is heard only about the records it was given.</summary>
+        private void OnClosingFrame(object? sender, OmpFrameEventArgs e)
+        {
+            if (e.Frame.Type == OmpFrameTypes.ExtensionUiRequest && e.Frame.Json.GetString("method") == OmpUiMethods.Notify)
+                HandleRelayNotification(e.Frame.Json.GetString("message"), _bridge.OriginOf(e.Frame));
         }
 
         private static JObject RelayRecordCommand(string session, JObject details, string request)
@@ -680,6 +752,8 @@ namespace Pomp.Hosting
             {
                 if (relay.Target.Kind != _partner.Kind || relay.Target.Id != _partner.Id) throw StaleBubble();
                 session = _info.SessionId ?? throw StaleBubble();
+                // It may have become a branch of the named conversation since the host found it.
+                if (relay.TargetSession != null && (relay.TargetSession != session || _sessionSwitchUncertain)) throw StaleBubble();
                 _inboundRelays[relay.Id] = inbound;
             }
             _goalRunner?.Stop(PompLanguage.Pick("채팅을 직접 입력해서 목표 실행을 중지했어요.", "Goal execution stopped by manual chat input."));

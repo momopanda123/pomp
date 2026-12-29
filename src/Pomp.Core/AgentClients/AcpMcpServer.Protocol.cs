@@ -20,8 +20,16 @@ namespace Pomp.AgentClients
 {
     internal sealed partial class AcpMcpServer
     {
+        internal static bool IsKnowledgeTool(string name) => name is "manage_knowledge" or "propose_knowledge";
+
+        internal static bool IsChatOnlyHostTool(string name) => IsKnowledgeTool(name) || name is
+            "manage_skills" or "manage_mcp" or "present_case_feedback" or "request_goal_run" or "chat_sessions";
+
+        internal bool OwnsOrigin(object? origin) => origin is McpSession session && session.BelongsTo(this);
+
         private bool Offered(HostToolDefinition tool) => tool.Hidden != true && tool.Name != HostToolNames.RemoveProjectFile &&
-            (HostToolNames.All.Contains(tool.Name) || tool.Name == "search_codebase" || (_control != null && tool.Name == "build_codebase_context")) &&
+            (HostToolNames.All.Contains(tool.Name) || tool.Name == "search_codebase" ||
+                (_control != null && (tool.Name == "build_codebase_context" || IsChatOnlyHostTool(tool.Name)))) &&
             EditGate?.AllowsHost(tool.Name) != false && _allowed(tool.Name) &&
             (_toolPolicy?.Invoke() ?? AcpToolPolicy.All).AllowsHostTool(tool.Name, _readOnlyRun?.Invoke() == true, _disabledTools?.Invoke());
 
@@ -244,6 +252,8 @@ namespace Pomp.AgentClients
                 _closed = _close.Token;
             }
 
+            internal bool BelongsTo(AcpMcpServer server) => ReferenceEquals(_server, server);
+
             internal bool Idle => _pending.IsEmpty && _running.IsEmpty;
             internal void Close() => _close.Cancel();
 
@@ -319,8 +329,19 @@ namespace Pomp.AgentClients
                         meta["antigravity.google/root_conversation_id"] is not JValue { Value: string root } || root != session)
                         return Error(id, -32602, "Desktop control requires the active top-level conversation.");
                 }
+                if (IsChatOnlyHostTool(name) && parameters["_meta"] is JObject chatMeta)
+                {
+                    // A CLI subagent shares the root's MCP connection, but these POMP tools belong to the top-level chat.
+                    var caller = chatMeta["antigravity.google/conversation_id"] is JValue { Value: string callerId } ? callerId : null;
+                    var root = chatMeta["antigravity.google/root_conversation_id"] is JValue { Value: string rootId } ? rootId : null;
+                    var session = _server._sessionClient?.SessionId;
+                    if ((caller != null && root != null && caller != root) ||
+                        (!string.IsNullOrEmpty(session) && ((caller != null && caller != session) || (root != null && root != session))))
+                        return Error(id, -32602, "This POMP tool requires the active top-level conversation.");
+                }
                 // agy runs a tool whose hook took too long, so what the hook refuses is refused here too.
-                if ((!control || name is "delegate_task" or "run_team") && _server.EditGate is { Permitted: false } && !AcpEditGate.ReadOnly(name))
+                if ((!control || name is "delegate_task" or "run_team") && _server.EditGate is { Permitted: false } &&
+                    !AcpEditGate.ReadOnly(name) && !IsChatOnlyHostTool(name))
                     return Result(id, AcpEditGate.Denied());
                 var arguments = parameters["arguments"] as JObject ?? new JObject();
                 if (control && _server.EditGate?.CheckPolicy("call_mcp_tool", name, arguments) is string blocked)

@@ -3,7 +3,7 @@ import { changesProjectFiles, EDIT_PLAN_TOOL, WORKER_HOST_TOOLS } from './tool-t
 
 /** Delivered by the RPC engine on the owning session's event bus, never reconstructed from chat text. */
 export interface PompMode {
- mode: 'normal' | 'persistent' | 'ultra';
+ mode: 'normal' | 'persistent' | 'ultra' | 'persistent-ultra';
  provider: string;
  model: string;
  clock?: 'server' | 'codex' | 'pomp';
@@ -15,6 +15,10 @@ export interface PompMode {
  thinking?: string;
  thinkingBefore?: string;
 }
+
+/** Persistent and Ultra are independent: one selection can hold both. */
+export const hasPersistent = (mode?: PompMode): boolean => mode?.mode === 'persistent' || mode?.mode === 'persistent-ultra';
+export const hasUltra = (mode?: PompMode): boolean => mode?.mode === 'ultra' || mode?.mode === 'persistent-ultra';
 
 export function matchesMode(mode: PompMode, ctx: ExtensionContext): boolean {
  return ctx.model?.provider === mode.provider && ctx.model.id === mode.model &&
@@ -82,7 +86,7 @@ function parseMode(args: string): PompMode {
  if (encoded.length > MAX_MODE_REQUEST || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) throw invalid();
  const value = record(JSON.parse(Buffer.from(encoded, 'base64').toString('utf8')));
  const { mode, clock, ultraWorker, ultraWorkers, deadline, inherit, thinking, thinkingBefore } = value;
- if (mode !== 'normal' && mode !== 'persistent' && mode !== 'ultra') throw invalid();
+ if (mode !== 'normal' && mode !== 'persistent' && mode !== 'ultra' && mode !== 'persistent-ultra') throw invalid();
  const result: PompMode = { mode, provider: text(value.provider), model: text(value.model) };
  if (clock != null) {
   if (clock !== 'server' && clock !== 'codex' && clock !== 'pomp') throw invalid();
@@ -143,7 +147,7 @@ const modes: SharedModes = (globalThis as typeof globalThis & { [modesKey]?: Sha
 
 /** Offers the main agent's live Persistent run to its subagents, or takes it back. */
 function shareMode(mode?: PompMode): void {
- modes.inherited = mode?.mode === 'persistent' && mode.inherit && mode.deadline !== undefined ? mode : undefined;
+ modes.inherited = mode && hasPersistent(mode) && mode.inherit && mode.deadline !== undefined ? mode : undefined;
  for (const change of modes.subagents) change(modes.inherited);
 }
 
@@ -205,7 +209,7 @@ export function registerPersistentClock(pi: ExtensionAPI): void {
  const sleepers = new Set<(reason: WakeReason) => void>();
  const change = (mode?: PompMode): void => {
   const previous = clock;
-  clock = mode?.mode === 'persistent' && (mode.clock === 'codex' || mode.clock === 'pomp') ? mode : undefined;
+  clock = mode && hasPersistent(mode) && (mode.clock === 'codex' || mode.clock === 'pomp') ? mode : undefined;
   const cancelled = !clock || !previous || clock.provider !== previous.provider || clock.model !== previous.model || clock.clock !== previous.clock || clock.inherit !== previous.inherit;
   if (cancelled || clock?.deadline !== previous?.deadline) {
    for (const wake of sleepers) wake(cancelled ? 'cancel' : 'deadline');

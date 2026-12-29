@@ -14,6 +14,10 @@ type Scope = { root: string; sourceSessionId: string; canPost: (root: string, so
 type View = { kind: 'ready'; permission: PendingPermission } | { kind: 'status'; label: MessageKey }
   | { kind: 'error'; label: MessageKey; detail?: string; retry: boolean };
 
+/** The live conversations a relay to this partner can be in: its tabs and those working in the background. */
+export const relayRecipients = (tabs: TabsState, target: Approval['target']) =>
+  [...tabs.tabs, ...(tabs.backgroundSessions ?? []).filter(row => row.isLive)].filter(row => row.partner.kind === target.kind && row.partner.id === target.id);
+
 /** Keyed to one exact registration. The inspected body and correlation live here, never in a transcript or a tab snapshot. */
 function ApprovalCard({ approval, root, sourceSessionId, canPost, suffix }: Scope & { approval: Approval; suffix?: string }) {
   const t = useT();
@@ -92,7 +96,7 @@ function ApprovalCard({ approval, root, sourceSessionId, canPost, suffix }: Scop
 export const RelayApprovals = memo(function RelayApprovals({ approvals, tabs, ...scope }: Scope & { approvals: Approval[]; tabs: TabsState }) {
   const shown = new Set<string>();
   const cards = approvals.flatMap(approval => {
-    const peers = tabs.tabs.filter(row => row.partner.kind === approval.target.kind && row.partner.id === approval.target.id);
+    const peers = relayRecipients(tabs, approval.target);
     const row = peers.find(entry => entry.sessionId === approval.sessionId);
     // A queued message steered into an existing turn can share its permission. Show that registration once.
     if (!row || approval.sessionId === scope.sourceSessionId || shown.has(approval.approvalId)) return [];

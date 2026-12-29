@@ -143,18 +143,33 @@ namespace Pomp.Hosting
                 }
                 if (epoch.IsCancellationRequested || !SameRoot(relay.Root, root))
                     throw new InvalidOperationException(PompLanguage.Pick("작업 영역이 바뀌었어요.", "The workspace changed."));
-                // The canonical Default conversation has its own manifest field, not a partner row (or an additional POMP tab).
-                if (relay.Target.Kind == "main") relay.Target = RequireDefaultPartner(root);
-                var id = _tabs.OpenSession(root, relay.Target) ?? MostRecent(root, relay.Target);
+                // The canonical Default conversation has its own manifest field, not a partner row (or an additional POMP tab). One named by
+                // its id goes to the default agent when it is restored, as from the conversation list; without any agent it stays as it is.
+                var named = relay.TargetSession != null && relay.Target.Kind == "main";
+                var partner = named ? InitialPartner(root) ?? relay.Target
+                    : relay.Target.Kind == "main" ? RequireDefaultPartner(root) : relay.Target;
+                var id = relay.TargetSession ?? _tabs.OpenSession(root, partner) ?? MostRecent(root, partner);
+                // A conversation named by its id works in the background: its partner's tab keeps the conversation it shows.
+                if (relay.TargetSession != null && Find(root, relay.TargetSession) == null) EnsureBackgroundCapacity(root);
                 var inheritAcp = !relay.FromHook && relay.RunAccess == null && relay.SourceSession is not (AutomationSource or RemoteSource);
-                var acp = inheritAcp && id == null && model != null && PompSession.InheritAcp(root, _options, relay.Target);
-                var (target, created) = await OpenChildAsync(root, id, relay.Target, null, epoch,
-                    acp: acp, modelId: acp ? model : null, allowAcp: true).ConfigureAwait(false);
+                var acp = inheritAcp && id == null && model != null && PompSession.InheritAcp(root, _options, partner);
+                var (target, created) = await OpenChildAsync(root, id, partner, null, epoch,
+                    acp: acp, modelId: acp ? model : null, allowAcp: true, background: relay.TargetSession != null).ConfigureAwait(false);
+                // A live conversation keeps the partner it has.
+                relay.Target = named && !created ? target.ConversationPartner : partner;
+                // Without a partner only a message to the conversation itself is taken.
+                if (relay.Target.Kind == "main") relay.Send.Main = true;
                 try
                 {
                     epoch.ThrowIfCancellationRequested();
                     if (target.ConversationId == relay.SourceSession) throw new InvalidOperationException(PompLanguage.Pick("보내는 탭과 받는 탭이 같아요.", "The sending and receiving tabs are the same."));
-                    if (target.ConversationId is string targetId) _tabs.Observe(root, targetId, created ? relay.Target : null);
+                    if (relay.TargetSession != null)
+                    {
+                        if (target.ConversationId != relay.TargetSession)
+                            throw new InvalidOperationException(PompLanguage.Pick("요청한 대화를 복원하지 못했어요.", "The requested conversation was not restored."));
+                        if (created) lock (_gate) DemoteToBackgroundLocked(target, root, relay.Target);
+                    }
+                    else if (target.ConversationId is string targetId) _tabs.Observe(root, targetId, created ? relay.Target : null);
                 }
                 catch { if (created) RemoveChild(target); throw; }
                 PublishTabs();
@@ -225,13 +240,18 @@ namespace Pomp.Hosting
             if (relay.SourceSession == RemoteSource) { OnRemoteRelay(delivery, update); return; }
             if (source != null && source.ApplyRelayUpdate(relay.SourceSession, update)) return;
             if (!update.Terminal) return;
-            lock (_gate)
-            {
-                _relayBacklog.Add(new RelayOutcome { Root = relay.Root, Session = relay.SourceSession, Update = update });
-                if (_relayBacklog.Count > MaxRelayBacklog) _relayBacklog.RemoveAt(0);
-            }
+            KeepRelayOutcome(relay.Root, relay.SourceSession, update);
             // It may have become showable between the attempt and the note.
             source?.PullRelayBacklog();
+        }
+
+        private void KeepRelayOutcome(string root, string session, RelayUpdate update)
+        {
+            lock (_gate)
+            {
+                _relayBacklog.Add(new RelayOutcome { Root = root, Session = session, Update = update });
+                if (_relayBacklog.Count > MaxRelayBacklog) _relayBacklog.RemoveAt(0);
+            }
         }
     }
 }

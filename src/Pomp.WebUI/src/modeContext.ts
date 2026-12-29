@@ -1,7 +1,7 @@
 import { createContext } from 'react';
 import type { Translate } from './i18n';
 import type { ModelInfo, PersistentThinking, SessionInfoPayload, SessionMode, UltraWorkerEntry } from './protocol';
-import { ACP_PROVIDER, isAcpSession, thinkingLabel } from './setup';
+import { ACP_PROVIDER, hasPersistent, hasUltra, isAcpSession, thinkingLabel } from './setup';
 
 /** Chat controls follow the selected model, even when a native conversation still owns the tab. */
 export function isAcpChat(session: SessionInfoPayload | null, fallback?: ModelInfo): boolean {
@@ -9,6 +9,19 @@ export function isAcpChat(session: SessionInfoPayload | null, fallback?: ModelIn
 }
 
 type Mode = SessionMode['mode'];
+/** What a button or a command switches on and off, beside the other one. */
+export type ModePart = 'persistent' | 'ultra';
+
+export const hasPart = (mode: Mode | undefined, part: ModePart) => part === 'ultra' ? hasUltra(mode) : hasPersistent(mode);
+
+export function withPart(mode: Mode, part: ModePart, on: boolean): Mode {
+  const persistent = part === 'persistent' ? on : hasPersistent(mode), ultra = part === 'ultra' ? on : hasUltra(mode);
+  return persistent ? ultra ? 'persistent-ultra' : 'persistent' : ultra ? 'ultra' : 'normal';
+}
+
+export function modeName(t: Translate, mode: Mode) {
+  return mode === 'persistent-ultra' ? `${t('mode.persistent')} + ${t('mode.ultra')}` : t(`mode.${mode}`);
+}
 export interface PersistentPicker {
   value?: PersistentThinking;
   levels: PersistentThinking[];
@@ -30,8 +43,8 @@ export interface ModeControls {
   /** Closes a change still waiting for confirmation (the panel's 취소); absent once its request is on the way. */
   cancel?: () => void;
   disabled: boolean;
-  change: (mode: Mode) => void;
-  command: (name: Exclude<Mode, 'normal'>, args: string, done: (task?: string, restoreMode?: 'normal' | 'ultra') => boolean) => void;
+  change: (part: ModePart, on: boolean) => void;
+  command: (name: ModePart, args: string, done: (task?: string, restoreMode?: 'normal' | 'ultra') => boolean) => void;
 }
 export const ModeContext = createContext<ModeControls | null>(null);
 

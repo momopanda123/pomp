@@ -181,18 +181,20 @@
   .mode-worker-label { display: none; }
   .mode-worker > .btn.small { padding-inline: 3px; gap: 2px; }
 }
-.mode-worker { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--pomp-fg); anchor-scope: --worker-picker; }
+.mode-worker { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--pomp-fg); }
 .mode-worker > button[aria-expanded="true"]:not(.mode-worker-progress) { anchor-name: --worker-picker; }
-.mode-worker .picker-pop.up { position-anchor: --worker-picker; --picker-width: 280px; }
-.mode-worker > .mode-thinking[aria-expanded="true"] ~ .picker-pop.up { --picker-width: 10em; }
+/* The open row's list belongs to the panel, outside the scrolling rows; it still sits on its button. */
+.mode-worker-pop { display: contents; color: var(--pomp-fg); }
+.mode-worker-pop .picker-pop.up { position-anchor: --worker-picker; --picker-width: 280px; }
+.mode-worker-pop .picker-pop[data-testid='ultra-thinking-picker'] { --picker-width: 10em; }
 .mode-worker-ops { display: flex; flex: none; }
-.mode-worker-ops .btn, .btn.mode-worker-add { flex: none; width: 20px; height: 20px; min-height: 0; padding: 0; line-height: 1; }
+.mode-worker-ops .btn, .btn:is(.mode-worker-add, .mode-workers-toggle) { flex: none; width: 20px; height: 20px; min-height: 0; padding: 0; line-height: 1; }
 .mode-worker > button { min-width: 0; max-width: 100%; white-space: nowrap; gap: 3px; }
 .mode-worker > button:not(.mode-thinking) { flex: 1 1 0; justify-content: space-between; }
 .mode-worker > .mode-thinking { flex: none; max-width: 44%; }
-.mode-timeline:has(.mode-workers) { flex-wrap: wrap; }
-.mode-timeline .mode-workers { flex: 1 1 11em; }
-.mode-timeline .mode-workers:has(.mode-worker-progress) { flex-basis: 100%; }
+.mode-timeline:not(.mode-setup):has(.mode-workers) { flex-wrap: wrap; }
+.mode-timeline:not(.mode-setup) > .mode-workers { flex: 1 1 11em; }
+.mode-timeline:not(.mode-setup) > .mode-workers:has(.mode-worker-progress) { flex-basis: 100%; }
 .mode-worker > button > svg { flex: none; }
 /* The name is never cut while the row can hold it: the progress message moves to the next line instead. */
 .mode-timeline .mode-worker:has(.mode-worker-progress) { flex-wrap: wrap; }
@@ -214,7 +216,7 @@
   .mode-timeline .mode-worker:has(.mode-worker-progress) > button:not(.mode-thinking):not(.mode-worker-progress) { flex: 1 1 auto; }
   .mode-timeline .mode-worker > .mode-worker-progress { flex-basis: 100%; }
 }
-.mode-worker .picker-pop, .mode-persistent-thinking .picker-pop { font-size: var(--pomp-font-size); white-space: normal; }
+.mode-worker-pop .picker-pop, .mode-persistent-thinking .picker-pop { font-size: var(--pomp-font-size); white-space: normal; }
 .mode-persistent-thinking { min-width: 0; }
 .mode-persistent-thinking > .btn.small { max-width: 100%; white-space: nowrap; gap: 2px; padding-inline: 4px; }
 .mode-persistent-thinking > .btn > span { overflow: hidden; text-overflow: ellipsis; }
@@ -237,28 +239,39 @@
   /* Never collapse the submodel or time limit to an unlabeled icon. */
   .mode-timeline { margin-inline: 6px; }
   .mode-timeline:has(.mode-duration-edit) { flex-wrap: wrap; }
-  .mode-timeline .mode-workers { flex-basis: 100%; }
   .mode-worker { gap: 2px; }
-  .mode-worker-ops .btn, .btn.mode-worker-add { width: 18px; height: 18px; }
-  .mode-worker .picker-option { flex-wrap: wrap; row-gap: 1px; }
-  .mode-worker .picker-hint { margin-left: 18px; max-width: calc(100% - 18px); }
-  .mode-worker .picker-label { flex: 1 1 calc(100% - 18px); }
+  .mode-worker-ops .btn, .btn:is(.mode-worker-add, .mode-workers-toggle) { width: 18px; height: 18px; }
+  .mode-worker-pop .picker-option { flex-wrap: wrap; row-gap: 1px; }
+  .mode-worker-pop .picker-hint { margin-left: 18px; max-width: calc(100% - 18px); }
+  .mode-worker-pop .picker-label { flex: 1 1 calc(100% - 18px); }
 }
 .mode-pending { flex-wrap: wrap; padding: 4px 8px; background: var(--pomp-panel-bg); border-left: 2px solid var(--pomp-focus-border); word-break: keep-all; }
 .mode-pending > span { min-width: 0; overflow-wrap: anywhere; max-height: 4.5em; overflow: auto; }
 .mode-actions { display: flex; gap: 4px; margin-left: auto; }
-.mode-pending:has(.mode-workers) { column-gap: clamp(4px, 4vw - 6px, 8px); }
-.mode-pending:has(.mode-workers) > strong { flex: none; white-space: nowrap; }
-.mode-pending > .mode-workers { flex: 1 1 0; }
-.mode-pending > .mode-workers + .mode-actions { align-self: flex-end; }
-@media (max-width: 359px) {
-  .mode-pending:has(.mode-workers) { padding-inline: 4px; column-gap: 3px; }
-  .mode-pending:has(.mode-workers) .btn.small { padding-inline: 4px; gap: 2px; }
-  .mode-pending:has(.mode-workers) > .mode-actions { gap: 2px; }
+/* Ultra's settings: the title and its buttons, what the last run used, then the rows across the whole panel. In a short pane the rows
+   give way first (down to one), so the conversation keeps room to read. */
+.chat-page:has(> .mode-setup) > .transcript-wrap { flex-basis: 140px; }
+.mode-setup { flex: 0 1000 auto; flex-flow: column nowrap; align-items: stretch; min-height: calc(2 * var(--pomp-bar-height) + 4px); }
+.mode-setup.mode-pending { min-height: calc(2 * var(--pomp-bar-height) + 12px); }
+.mode-setup:has(> .mode-usage) { min-height: calc(2 * var(--pomp-bar-height) + 8px + 1.5em); }
+.mode-setup:has(> .mode-workers[hidden]) { flex-shrink: 0; min-height: 0; }
+.mode-splitter::after { background: var(--pomp-border); }
+.mode-setup-head { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; min-height: var(--pomp-bar-height); white-space: nowrap; }
+.mode-setup-head > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.mode-usage { display: flex; flex: none; flex-wrap: wrap; gap: 0 10px; min-width: 0; }
+.mode-setup > .mode-workers { flex: 0 1 auto; min-height: 0; max-height: 132px; overflow-y: auto; }
+.mode-setup .mode-worker { flex: none; }
+.mode-setup .mode-worker:not(:has(.mode-worker-progress)) > button:not(.mode-thinking) { flex: 1 1 0; }
+/* The result already has a line of its own here: a third line for the thinking level would leave a single row in sight. */
+@container (max-width: 260px) {
+  .mode-setup .mode-worker:has(.mode-worker-progress) > button:not(.mode-thinking):not(.mode-worker-progress) { flex-basis: 4.5em; }
 }
-@media (max-width: 299px) {
-  .mode-pending > .mode-workers { flex-basis: 100px; }
-  .mode-pending > .mode-workers + .mode-actions { flex-basis: 100%; justify-content: flex-end; }
+/* The list clips a ring drawn around its buttons. */
+.mode-setup .mode-worker > .btn:focus-visible, .mode-setup .mode-worker-ops > .btn:focus-visible { outline-offset: -1px; }
+@media (max-width: 359px) {
+  .mode-pending.mode-setup { padding-inline: 4px; }
+  .mode-pending.mode-setup .btn.small { padding-inline: 4px; gap: 2px; }
+  .mode-pending.mode-setup .mode-actions { gap: 2px; }
 }
 .fast-toggle.failed { box-shadow: inset 0 0 0 2px var(--pomp-error); }
 :is(.fast-toggle, .questions-toggle) .spinner { width: 10px; height: 10px; }

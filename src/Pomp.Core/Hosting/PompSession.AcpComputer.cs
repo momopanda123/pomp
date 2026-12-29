@@ -62,17 +62,16 @@ namespace Pomp.Hosting
             }
             if (owner == null) return PompLanguage.Pick("화면 제어 잠금 오류", "Screen control lock unavailable");
             if (TakeComputerOwner(owner, session) is string error) return error;
+            bool granted;
             lock (_stateLock)
             lock (_computerLock)
             {
-                if (AcpDesktopReadyLocked() && client == _acpClient && session == _info.SessionId &&
-                    ComputerOptions.Policy != ComputerUsePolicy.Off && _computerOwner == owner)
-                {
-                    _acpDesktop = new AcpDesktopGrant(client, session);
-                    return null;
-                }
-                _computerOwnerTab = null;
+                granted = AcpDesktopReadyLocked() && client == _acpClient && session == _info.SessionId &&
+                    ComputerOptions.Policy != ComputerUsePolicy.Off && _computerOwner == owner;
+                if (granted) _acpDesktop = new AcpDesktopGrant(client, session);
+                else _computerOwnerTab = null;
             }
+            if (granted) return YieldComputer();
             owner.Release(session);
             return ModeChangedMessage;
         }

@@ -669,9 +669,21 @@ namespace Pomp.Ui
         public string? Thinking { get; set; }
     }
 
+    /// <summary>The reasoning modes a conversation can select. Persistent and Ultra are independent of each other.</summary>
+    public static class PompModes
+    {
+        public const string Normal = "normal", Persistent = "persistent", Ultra = "ultra", PersistentUltra = "persistent-ultra";
+        public static bool IsKnown(string? mode) => mode is Normal or Persistent or Ultra or PersistentUltra;
+        public static bool HasPersistent(string? mode) => mode is Persistent or PersistentUltra;
+        public static bool HasUltra(string? mode) => mode is Ultra or PersistentUltra;
+    }
+
     public sealed class PompModePayload
     {
-        public string Mode { get; set; } = "normal";
+        /// <summary>One of <see cref="PompModes"/>.</summary>
+        public string Mode { get; set; } = PompModes.Normal;
+        [JsonIgnore] public bool HasPersistent => PompModes.HasPersistent(Mode);
+        [JsonIgnore] public bool HasUltra => PompModes.HasUltra(Mode);
         public bool PersistentAvailable { get; set; }
         public bool PersistentManaged { get; set; }
         /// <summary>Persistent-only selector: auto or a fixed level. Effort reports the outgoing request separately.</summary>
@@ -773,7 +785,7 @@ namespace Pomp.Ui
     {
         /// <summary>Unique id of this steered message (never a turn's prompt id).</summary>
         public string SteerId { get; set; } = string.Empty;
-        public long Timestamp { get; set; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        public long? Timestamp { get; set; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
         public string? ClientMessageId { get; set; }
 
@@ -879,6 +891,9 @@ namespace Pomp.Ui
     public sealed class BtwAskPayload
     {
         public string RequestId { get; set; } = string.Empty;
+
+        /// <summary>The conversation the page shows; the host refuses a question for another one.</summary>
+        public string? SessionId { get; set; }
         public string Question { get; set; } = string.Empty;
 
         /// <summary>The topic (id of its first record) this question follows up; null starts a new topic.</summary>
@@ -887,6 +902,8 @@ namespace Pomp.Ui
 
     public sealed class BtwCancelPayload
     {
+        /// <summary>The conversation the page shows; the host ignores a cancel for another one.</summary>
+        public string? SessionId { get; set; }
         public string? RecordId { get; set; }
     }
 
@@ -1679,7 +1696,10 @@ namespace Pomp.Ui
     public sealed class SessionModePayload
     {
         public string RequestId { get; set; } = string.Empty;
+        /// <summary>One of <see cref="PompModes"/>.</summary>
         public string Mode { get; set; } = string.Empty;
+        [JsonIgnore] public bool HasPersistent => PompModes.HasPersistent(Mode);
+        [JsonIgnore] public bool HasUltra => PompModes.HasUltra(Mode);
         // Keep the JSON type: a fractional minute must not be rounded into an accepted duration.
         [JsonProperty(NullValueHandling = NullValueHandling.Include)]
         public JToken? MaxMinutes { get; set; }

@@ -58,7 +58,8 @@ namespace Pomp.Hosting
             get
             {
                 lock (_stateLock) if (_admittingChat > 0 || _chatQueue.Count > 0) return true;
-                return SessionChangeBusy() || _goalRunner.IsExecuting || _dispatcher.ActiveCount != 0 || Volatile.Read(ref _explicitEditorRequests) != 0;
+                // The engine cancels a side question when it changes to another conversation.
+                return SessionChangeBusy() || _goalRunner.IsExecuting || _dispatcher.ActiveCount != 0 || Volatile.Read(ref _explicitEditorRequests) != 0 || _ui.SideQuestionRunning;
             }
         }
 
@@ -428,7 +429,7 @@ namespace Pomp.Hosting
             return bytes;
         }
         // Called under the send decision's state lock; Stop must not race a first-item pause reset.
-        private QueuedChat EnqueueChatLocked(ChatSendPayload send, ConversationPartnerPayload? partner, long generation, bool allowResume = true, InboundRelay? relay = null)
+        private QueuedChat EnqueueChatLocked(ChatSendPayload send, ConversationPartnerPayload? partner, long generation, Recipient recipient, bool allowResume = true, InboundRelay? relay = null)
         {
             ValidateQueuedSend(send);
             if (_sessionSwitchUncertain || _recoveryStatus != "ready" || ChatBridgeState != BridgeState.Running)
@@ -437,7 +438,7 @@ namespace Pomp.Hosting
             var empty = _chatQueue.Count == 0;
             if (empty) _queueSession = _info.SessionId;
             if (_queueSession != _info.SessionId) throw new InvalidOperationException(PompLanguage.Pick("이 대기열은 다른 대화의 항목이에요.", "This queue belongs to another conversation."));
-            var item = new QueuedChat { Id = Guid.NewGuid().ToString("N"), Send = CopySend(send), Partner = partner == null ? null : CopyPartner(partner), Relay = relay };
+            var item = new QueuedChat { Id = Guid.NewGuid().ToString("N"), Send = CopySend(send), Recipient = recipient.Settled, Partner = partner == null ? null : CopyPartner(partner), Relay = relay };
             item.Send.ExpectedCommand ??= CurrentSlashAction(item.Send.Text);
             _chatQueue.Add(item);
             if (QueueBytes() > 1800 * 1024) { _chatQueue.Remove(item); throw new InvalidOperationException(PompLanguage.Pick("대기열이 너무 커요.", "The queue is too large.")); }
@@ -451,7 +452,7 @@ namespace Pomp.Hosting
             _ui.Post(UiMessageTypes.ChatQueued, new ChatQueuedPayload { ClientMessageId = send.ClientMessageId, ItemId = item.Id });
             PublishChatQueue();
         }
-        private Task HandleQueueAsync(JObject args)
+        private Task HandleQueueAsync(JObject args, Recipient recipient)
         {
             var requestId = (string?)args["requestId"] ?? "";
             try
@@ -460,7 +461,7 @@ namespace Pomp.Hosting
                     throw new InvalidOperationException(PompLanguage.Pick("대화가 바뀌어 요청을 적용하지 않았어요.", "The conversation changed; the request was not applied."));
                 var command = Pomp.Json.PompJson.ToObject<ChatQueueCommandPayload>(args) ?? throw new ArgumentException(PompLanguage.Pick("대기열 명령 형식이 올바르지 않아요.", "The queue command is invalid."));
                 // Sends now: the item goes to the running agent (or, with nothing running, starts a turn) instead of waiting its turn.
-                if (command.Action == "steer") return SteerQueuedAsync(requestId, command.Id);
+                if (command.Action == "steer") return SteerQueuedAsync(requestId, command.Id, recipient);
                 lock (_stateLock)
                 {
                     var item = _chatQueue.FirstOrDefault(q => q.Id == command.Id);
@@ -468,7 +469,7 @@ namespace Pomp.Hosting
                     {
                         case "clear": _chatQueue.Clear(); _queueSession = null; break;
                         case "pause": _queuePaused = true; _queueReason = PompLanguage.Pick("사용자가 대기열을 일시정지했어요.", "Queue paused by the user."); break;
-                        case "resume": ResumeQueueLocked(); break;
+                        case "resume": ResumeQueueLocked(recipient); break;
                         case "edit":
                             if (item == null || command.Text == null) throw new ArgumentException(PompLanguage.Pick("대기열 항목이나 글이 올바르지 않아요.", "The queue item or text is invalid."));
                             var candidate = CopySend(item.Send); candidate.Text = command.Text; ValidateQueuedSend(candidate);
@@ -490,12 +491,19 @@ namespace Pomp.Hosting
             catch (Exception ex) { Reply(UiMessageTypes.ChatQueueReply, requestId, ex.Message); }
             return Task.CompletedTask;
         }
-        /// <summary>The queue's resume action (also a messenger's, <see cref="ResumeQueue"/>); throws with the reason it cannot resume now.</summary>
-        private void ResumeQueueLocked()
+        /// <summary>
+        /// The queue's resume action (also a messenger's, <see cref="ResumeQueue"/>): what waits goes to the model selected when it was asked for.
+        /// Throws with the reason it cannot resume now.
+        /// </summary>
+        private void ResumeQueueLocked(Recipient recipient)
         {
+            // Asked for right after a model choice that was then refused: the other model must not get it.
+            if (LostRecipientLocked(recipient) is string lost) throw new InvalidOperationException(lost);
+            if (recipient.Antigravity && _acpClient == null) throw new InvalidOperationException(AcpSignedOut);
             if (_sessionSwitchUncertain || _recoveryStatus != "ready" || ChatBridgeState != BridgeState.Running) throw new InvalidOperationException(PompLanguage.Pick("대화가 복원되지 않았어요.", "The conversation is not recovered."));
             if (_chatQueue.Count > 0 && _queueSession != _info.SessionId) throw new InvalidOperationException(PompLanguage.Pick("이 대기열은 다른 대화의 항목이에요.", "This queue belongs to another conversation."));
             _queuePaused = false; _queueReason = null;
+            foreach (var waiting in _chatQueue) waiting.Recipient = recipient.Settled;
         }
 
         /// <summary>
@@ -511,8 +519,8 @@ namespace Pomp.Hosting
         {
             lock (_stateLock)
             {
-                if (!QueueHeldLocked()) return false;
-                try { ResumeQueueLocked(); }
+                if (!QueueHeldLocked() || _pendingModelSwitches > 0) return false;
+                try { ResumeQueueLocked(CurrentRecipientLocked()); }
                 catch (InvalidOperationException ex) { _logger.Info("The queue was not resumed: " + ex.Message); return false; }
             }
             PublishChatQueue();
@@ -541,14 +549,14 @@ namespace Pomp.Hosting
                     // A message an event rule queued keeps its marker: its turn must never forward again (PompSession.AgentHooks.cs).
                     var send = CopySend(next.Send);
                     send.ClientMessageId = (next.Send.ClientMessageId?.StartsWith(HookMessagePrefix, StringComparison.Ordinal) == true ? HookMessagePrefix : "queue-") + Guid.NewGuid().ToString("N");
-                    await HandleChatSendAsync(send, generation, expectedSession: _queueSession, bypassQueue: true, capturedPartner: next.Partner, queuedItemId: next.Id, relay: next.Relay).ConfigureAwait(false);
+                    await HandleChatSendAsync(send, generation, next.Recipient, expectedSession: _queueSession, bypassQueue: true, capturedPartner: next.Partner, queuedItemId: next.Id, relay: next.Relay).ConfigureAwait(false);
                     if (next.Relay != null) PublishInboundRelays();
                 });
             }
         }
         private AgentRunHistory? RunHistory() { lock (_stateLock) return _runHistory; }
         private void PublishRunHistory() => _ui.Post(UiMessageTypes.AgentsHistoryState, RunHistory()?.View() ?? new AgentsHistoryStatePayload(), UiDelivery.State);
-        private async Task HandleRunHistoryAsync(JObject args)
+        private async Task HandleRunHistoryAsync(JObject args, Recipient recipient)
         {
             var requestId = (string?)args["requestId"] ?? "";
             try
@@ -590,7 +598,7 @@ namespace Pomp.Hosting
                         // Child identifiers are scoped to the conversation, not unique across tabs.
                         if (target.Kind == "dm" && entry.SessionId != session) throw StaleBubble();
                     }
-                    if (!await HandleChatSendAsync(send, generation, expectedSession: session, acceptQueued: true).ConfigureAwait(false))
+                    if (!await HandleChatSendAsync(send, generation, recipient, expectedSession: session, acceptQueued: true).ConfigureAwait(false))
                         throw new InvalidOperationException(PompLanguage.Pick("실행 기록을 다시 보내지 못했어요.", "Run history could not be sent again."));
                 }
                 PublishRunHistory(); Reply(UiMessageTypes.AgentsHistoryReply, requestId, null);
@@ -667,6 +675,7 @@ namespace Pomp.Hosting
         {
             public string Id { get; set; } = "";
             public ChatSendPayload Send { get; set; } = new ChatSendPayload();
+            public Recipient Recipient { get; set; }
             public ConversationPartnerPayload? Partner { get; set; }
             /// <summary>Set when another conversation sent this message here (<see cref="AcceptRelay"/>).</summary>
             public InboundRelay? Relay { get; set; }

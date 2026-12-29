@@ -41,7 +41,8 @@
     <PompIdeMajor Condition="'$(PompIdeMajor)' == ''">0</PompIdeMajor>
     <PompFlavorIdeMajor Condition="'$(PompVsFlavor)' == 'VS2017'">15</PompFlavorIdeMajor>
     <PompFlavorIdeMajor Condition="'$(PompVsFlavor)' == 'VS2019'">16</PompFlavorIdeMajor>
-    <PompFlavorIdeMajor Condition="'$(PompVsFlavor)' == 'VS2022'">17</PompFlavorIdeMajor>
+    <!-- VS 2022 and VS 2026 share the x64 package, but deploy to their own Exp hives. -->
+    <PompFlavorIdeMajor Condition="'$(PompVsFlavor)' == 'VS2022' And ('$(PompIdeMajor)' == '17' Or '$(PompIdeMajor)' == '18')">$(PompIdeMajor)</PompFlavorIdeMajor>
     <DeployExtension Condition="'$(PompIdeMajor)' != '$(PompFlavorIdeMajor)'">false</DeployExtension>
     <!-- Explicit instead of relying on the VSSDK default: F5 (Debug) must deploy the flavour of the running IDE to its Experimental instance. -->
     <DeployExtension Condition="'$(PompVsFlavor)' != 'VS2019' And '$(BuildingInsideVisualStudio)' == 'true' And '$(Configuration)' == 'Debug' And '$(PompIdeMajor)' == '$(PompFlavorIdeMajor)'">true</DeployExtension>

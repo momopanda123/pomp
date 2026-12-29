@@ -1,5 +1,5 @@
 import { useContext, useEffect, useRef, useState, type KeyboardEvent } from 'react';
-import { ModeContext } from '../modeContext';
+import { hasPart, ModeContext } from '../modeContext';
 import { newId } from '../format';
 import { useT } from '../i18n';
 import { MAX_GOAL_CHARS } from '../limits';
@@ -39,7 +39,7 @@ export function GoalCard({ card, root, sessionId, busy, onClose }: { card: GoalC
   }, [pending, t]);
 
   const modes = useContext(ModeContext);
-  const persistent = modes?.info?.mode === 'persistent';
+  const persistent = hasPart(modes?.info?.mode, 'persistent');
   const locked = !armed || pending || busy || persistent || modes?.pending;
   const start = (): void => {
     if (locked) return;

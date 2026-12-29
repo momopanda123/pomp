@@ -20,11 +20,12 @@ namespace Pomp.Features
     {
         public static readonly ComputerUseOptions Default = new ComputerUseOptions(ComputerUsePolicy.PerConversation, browser: false, confirmReads: false);
 
-        public ComputerUseOptions(ComputerUsePolicy policy, bool browser, bool confirmReads)
+        public ComputerUseOptions(ComputerUsePolicy policy, bool browser, bool confirmReads, bool multiple = false)
         {
             Policy = policy;
             Browser = browser;
             ConfirmReads = confirmReads;
+            Multiple = multiple;
         }
 
         public ComputerUsePolicy Policy { get; }
@@ -34,6 +35,9 @@ namespace Pomp.Features
 
         /// <summary>Screenshots, window lists and accessibility reads ask too (otherwise only input, focus and clipboard writes ask).</summary>
         public bool ConfirmReads { get; }
+
+        /// <summary>Several conversations may have the screen at the same time; otherwise one on the PC.</summary>
+        public bool Multiple { get; }
     }
 
     /// <summary>Settings that carry <see cref="ComputerUseOptions"/>; a host without them gets <see cref="ComputerUseOptions.Default"/>.</summary>

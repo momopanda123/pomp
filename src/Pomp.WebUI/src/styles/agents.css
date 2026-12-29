@@ -508,7 +508,7 @@
 .composer-bar .picker-thinking .picker-pop.up { position-anchor: --thinking-picker; }
 .composer-bar .picker-model .picker-pop.up { position-anchor: --model-picker; --picker-width: 280px; }
 .composer-bar :is(.send-target-anchor, .picker-model, .picker-thinking) .picker-pop.up,
-.mode-worker .picker-pop.up {
+.mode-worker-pop .picker-pop.up {
   --picker-list-width: min(var(--picker-width, 240px), calc(100% - 16px));
   left: clamp(8px, anchor(left, 8px), calc(100% - var(--picker-list-width) - 8px));
   right: auto;

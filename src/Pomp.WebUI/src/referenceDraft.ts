@@ -149,13 +149,14 @@ export function resolveFilePaste(draft: ReferenceDraft, span: Extract<ReferenceS
   return replace(draft, draft.text.slice(0, span.start) + insert + draft.text.slice(span.end), span.start, span.end, spans);
 }
 
-export function expandReferenceDraft(draft: ReferenceDraft): string {
+/** What is sent. With `plainFiles` a file is its readable @mention, for text that people see as it is. */
+export function expandReferenceDraft(draft: ReferenceDraft, plainFiles = false): string {
   if (!draft.references?.length) return draft.text;
   const parts: string[] = [];
   let end = 0;
   for (const span of draft.references) {
     parts.push(draft.text.slice(end, span.start), 'partner' in span ? mentionText(span.partner)
-      : 'file' in span ? encodeInlineFile(span.file, span.mention) : 'reference' in span ? encodeCodeReference(span.reference) : '');
+      : 'file' in span ? plainFiles ? span.mention ?? mentionSelectionToken(span.file) : encodeInlineFile(span.file, span.mention) : 'reference' in span ? encodeCodeReference(span.reference) : '');
     end = span.end;
   }
   parts.push(draft.text.slice(end));

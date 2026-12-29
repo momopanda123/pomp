@@ -2,6 +2,7 @@
 const ko = {
   'toolHelp.goal': '목표 생성·진행 상태 및 남은 토큰 확인',
   'toolHelp.request_goal_run': '목표 실행 제안 (확인 후 시작)',
+  'toolHelp.chat_sessions': '세션 ID로 다른 대화 목록·내용 조회, 메시지 전달',
   'toolHelp.todo': '워크플로 할 일 정리·상태 갱신',
   'toolHelp.enter_plan_only': '파일 수정 없이 계획 전용 모드 전환',
   'toolHelp.choose_edit_plan': '편집 전 수정 계획 선택 요청',
@@ -79,6 +80,7 @@ const ko = {
 const en: Record<keyof typeof ko, string> = {
   'toolHelp.goal': 'Goal creation, progress and remaining tokens',
   'toolHelp.request_goal_run': 'Goal run proposal (starts after confirmation)',
+  'toolHelp.chat_sessions': 'List, read and message other conversations by session ID',
   'toolHelp.todo': 'Workflow task steps and status updates',
   'toolHelp.enter_plan_only': 'Plan-only mode without file edits',
   'toolHelp.choose_edit_plan': 'Edit plan selection before changes',

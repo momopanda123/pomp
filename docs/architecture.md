@@ -130,7 +130,7 @@ docs/                                    이 문서, ui-protocol.md
   - 다른 이유로 패키지가 로드될 때도 같은 확인을 한다. 나중에 채팅 창을 열면 페이지가 이미 있는 호스트에 붙고, `ui/ready`가 상태를 다시 보낸다.
 - WebView2 런타임이 없거나 `111.0.1661.41`보다 오래되면 안내 패널을 띄우고 omp를 시작하지 않는다. 패널에는 다운로드 링크·재시도·로그 보기가 있다.
 - 도구 창을 닫아도 omp 세션은 유지된다(창 숨김).
-- `ui/ready`마다 호스트가 대화 로그를 재생한다. 최대 3 MiB/3000개이고, 오래된 턴부터 제거한다.
+- `ui/ready`마다 호스트가 대화 로그를 재생한다. 최대 3 MiB/3000개이고, 넘친 앞부분은 압축해 보관했다가(대화당 32 MiB) 위로 스크롤하면 `chat/loadOlder`로 돌려준다.
 - 새 세션을 완료하면 재생 로그를 비운다.
 
 ### 슬래시 명령과 세션 목록
@@ -221,10 +221,23 @@ omp 정식 명세: <https://github.com/can1357/oh-my-pi/blob/main/docs/rpc.md>
 - 질문 없는 `/btw`는 빈 패널만 연다. 질문을 실제로 제출하기 전에는 `pending`이나 `btw/ask`를 만들지 않는다.
 - omp는 도구 없이 글로만 답하고 실행 중인 작업을 기다리지도 막지도 않는다. 질문과 답은 대화 기록에 들어가지 않는다.
 - 호스트는 중계만 한다: `btw/ask` → `btw`, `btw/cancel` → `btw_cancel`. 현재 omp 프로세스의 `btw_record`, `btw_delta`만
-  `btw/record`, `btw/delta`로 전달한다. `btw/*`는 `chat/*`가 아니어서 재생 기록에 남지 않는다.
+  `btw/record`, `btw/delta`로 전달한다. `btw/*`는 재생 기록에 남지 않는다. 호스트는 마지막 곁질문의 상태만 보관해 페이지가 그 대화로 돌아오면 다시 보낸다.
 - 채팅 명령 큐 밖에서 처리한다. 진행 중인 보내기나 조향 뒤에 줄 서지 않는다.
 - 이어 묻기는 주제의 첫 기록 id(`recordId`)로 보낸다. omp가 이전 문답을 맥락으로 다시 넣는다. 한 세션에 곁질문은 한 번에 하나다.
-- 패널을 닫으면 그 주제의 진행 중 답만 취소한다. 대화 전환은 omp가 곁질문을 취소하고 페이지는 패널을 닫는다.
+- 패널을 닫으면 그 주제의 진행 중 답만 취소한다. 패널은 대화마다 따로 유지되고, 다른 대화로 옮겨도 답은 계속된다.
+- Antigravity가 답하는 대화에서는 호스트가 진행 중인 요청과 도구 상황을 질문에 붙인다. 화면에는 사용자가 쓴 질문만 보인다.
+  전용 Antigravity 대화는 별도의 비공개 CLI 세션이 답하며 진행 중인 작업을 건드리지 않는다.
+- 같은 질문을 연달아 보내도 뒤늦게 도착한 이전 답변이 새 답변을 덮어쓰지 않는다. 분기 전에 보낸 질문이나 취소 요청은 새 분기에 적용하지 않는다.
+
+### 입력 수신 모델 고정
+
+- 입력의 수신 모델은 보낸 시점에 정해진다(`Recipient`). 대기열·goal·워크플로·이어서 진행도 같다.
+- Antigravity용 입력은 로그아웃이나 모델 선택 실패 뒤 omp 모델로 넘기지 않는다. omp용 입력이나 omp 모델을 고른 직후 보낸 입력도 Antigravity로 넘기지 않는다.
+- 모델 전환이 대기 중일 때는 모드 변경(`/persistent` 포함)과 메신저 `/resume`을 거절한다.
+- goal은 확정한 모델에 고정된다(omp ↔ Antigravity뿐 아니라 omp 모델 간 전환도 차단한다).
+- 거절된 직접 입력은 입력창에, 대기열 항목은 일시정지한 대기열에 남는다. goal·워크플로·이어서 진행 같은 자동 입력은 오류로 알린다.
+- Antigravity CLI 유실이나 로그아웃으로 일시정지된 대기열은 모델 재선택을 막지 않는다. 사용자가 대기열을 다시 시작하면(화면의 다시 시작, 메신저의 `/resume`) CLI 연결이 확인된 상태에서 기다리던 항목을 그때 선택한 모델로 보낸다. 방금 한 모델 선택이 실패했으면 다시 시작하지 않는다.
+- omp 실행(확장 명령 등) 중에 Antigravity용으로 보낸 조향은 omp에 전달하지 않고 대기열에 넣는다. 메신저 `/model`도 UI와 같은 직렬화·해제 경로를 탄다.
 
 ### 음성 입력
 
@@ -248,7 +261,6 @@ omp 정식 명세: <https://github.com/can1357/oh-my-pi/blob/main/docs/rpc.md>
 
 - 엔진이 준비될 때까지 90초 기다린다(`EngineStartTimeout`). 설치·업데이트 직후의 첫 시작이나 바쁜 PC에서는 정상 시작에도 30초가 넘기도 한다. 필요한 명령이 있는지 확인하는 시간은 30초다.
 - 엔진의 stdout·stderr는 파이프마다 전용 스레드에서 기다린다(`SystemOmpProcessLauncher`). `Process`의 파이프는 비동기 I/O가 아니어서, 스레드 풀에서 기다리면 대화 몇 개로 풀이 바닥나고 호스트 전체가 몇 초씩 멈춘다.
-- 검사: `tests/AgentRoles`의 `--engine-start`, `--engine-output`, `--retry-settle`(분기한 대화의 엔진이 준비된 뒤 재시도를 보내는지).
 
 ### 하트비트와 감시
 
@@ -592,7 +604,9 @@ POMP는 사용자 PC에 설치된 공식 omp를 그대로 실행한다. VSIX에�
 
 **한 PC 한 대화**
 
-- 화면 입력 제어는 PC 전체에서 한 대화만 쓴다. 기록은 `%LOCALAPPDATA%\Pomp\state\computer-owner.json`이다: `{ instance, pid, processStart, sessionId, label, workspace, updatedAt }`.
+- 화면 입력 제어는 PC 전체에서 한 대화만 쓴다. 기록은 `%LOCALAPPDATA%\Pomp\state\computer-owner.json`이다: `{ instance, pid, processStart, sessionId, label, workspace, updatedAt, others? }`.
+  - 옵션 **여러 대화에서 동시에 화면 제어**(`ComputerUseOptions.Multiple`, 기본 False)를 켜면 다른 소유자가 있어도 `others`에 더해 가진다. 켜려는 대화의 옵션을 따른다.
+  - 캡처와 입력은 PC 전체에서 하나씩 실행하고(`DesktopTurn`), 다른 대화가 입력하면 그 전 캡처로는 입력하지 못한다. 다른 대화가(다른 VS 포함) 사용자 답을 기다리는 동안에는 화면을 쓰지 못한다. 그 승인 창을 대신 누를 수 있기 때문이다. 옵션을 끄면 먼저 가진 대화만 남는다.
   - 가지기와 놓기는 이름 있는 뮤텍스(`Local\Pomp.ComputerOwner`) 안에서 읽고 원자적으로 쓴다. 두 대화(이 VS의 다른 탭, 다른 Visual Studio)가 동시에 눌러도 하나만 가진다.
   - `pid`의 프로세스가 없거나 시작 시각이 다르면 오래된 기록이라 비어 있는 것으로 본다. 같은 프로세스의 기록은 그 POMP 세션이 살아 있는 동안만 유효하다.
   - 호스트는 파일 변경을 감시하고 3초마다 다시 읽는다. 바뀌면 `computer/state`를 다시 보낸다.
@@ -617,7 +631,7 @@ POMP는 공식 `omp` 오버레이에서 엔진 내장 `computer` prelude를 끄�
 
 - 탭 구성:
   - 작업: **워크플로 · 코드 점검 · 자동화**
-  - 에이전트: **역할 · 팀 · 조언자 · 작업기록**
+  - 에이전트: **역할 · 팀 · 조언자**
   - 도구: **에이전트 이름 도구 · 스킬 · MCP · 지식 · 규칙**
 - 목록은 공용 표(`components/ui.tsx` DataTable: 하나의 grid, 행은 subgrid)·스위치·배지·아이콘 버튼으로 그린다. 검색과 20개씩 페이지가 있다.
 - 코드 점검은 에이전트 지적과 VS 컴파일러 오류·경고를 합쳐, 현재 보낼 대상에 해결 요청 하나로 보낸다. 편집기 컨텍스트는 없고 50개·12,000자까지다.
@@ -700,6 +714,15 @@ omp --mode rpc --no-session --no-extensions --no-skills --no-rules -e <package>\
 - `apiKey` 항목 가운데 사용자가 직접 띄우는 서버(엔진의 `endpoint-type`: LiteLLM, llama.cpp, LM Studio, Ollama, vLLM)는 공급자 목록에 넣지 않는다. omp는 이런 서버를 정해진 로컬 주소에서 찾으므로 키만으로는 연결되지 않는다. 주소를 받는 로컬 모델 서버 양식으로 추가한다.
 - 로컬 모델 서버는 저장한 API 형식으로 등록한다. 형식은 omp의 `api` 값 그대로다: `openai-completions`(Chat Completions, 기본값), `openai-responses`, `anthropic-messages`. 기본값은 `local-models.json`과 `POMP_LOCAL_MODELS`에 적지 않으므로, 형식이 생기기 전에 저장한 서버와 모양이 같다. 목록에 없는 값이 든 파일은 읽지 않고, 확장은 모르는 형식의 서버를 등록하지 않는다.
 - Chat Completions 서버의 종류는 omp가 `/models` 응답으로 알아낸다(`providerType`). 다른 두 형식에는 이 판별이 없다.
+- 로컬 모델 서버 모델의 추론 단계는 `local-models.ts`가 아래 순서로 정한다. 앞의 근거가 있으면 뒤는 보지 않는다.
+  1. `/models` 행이 직접 적은 단계(`reasoning_efforts`, `thinking.efforts`, `supported_efforts`, llama.cpp의 `reasoning.supported_efforts`). 행이 `reasoning: false`면 추론 없음. 빈 `reasoning_efforts`도 추론 없음이다. 나머지 목록은 비었거나 아는 단계가 없으면 적지 않은 것으로 보고 다음 근거로 넘어간다. gateway 행(`provider/id`이고 `owned_by`가 그 공급자)에서는 `reasoning_efforts`만 읽고, 없으면 2·3을 건너뛰어 4로 간다.
+  2. 서버의 채팅 템플릿(llama.cpp `/props`, Ollama `/api/show`). llama.cpp가 템플릿에 직접 시험해 본 단계(`chat_template_caps.reasoning_effort_levels`)가 있으면 그것을 쓴다. 없으면 템플릿에서 `reasoning_effort`를 비교하는 값, 검사하는 목록, 찾아보는 맵을 모두 모으고, 이름을 붙여 둔 목록·맵도 따라간다.
+  3. 자체 전송 형식이 있는 계열(Qwen). 단계와 형식을 계열 규칙대로 둔다.
+  4. omp 카탈로그가 같은 이름으로 아는 모델(`resolveModelReference`). 프록시가 `gpt-…`, `claude-…-thinking`처럼 이름만 내놓는 모델은 여기서 `xhigh`·`max`까지 받는다. gateway 행은 그 공급자의 같은 모델을 먼저 찾고, omp가 그 공급자를 모르면 모델 이름으로 찾는다.
+  5. 알려진 추론 계열 이름이나 행의 추론 표시만 있는 모르는 모델은 낮음·보통·높음으로 둔다. 근거 없이 그 위 단계를 만들지 않는다.
+- 기본 단계는 서버가 알려 준 값을 쓴다: 행의 `reasoning.default_effort`, 없으면 템플릿이 스스로 넣는 값(`reasoning_effort | default('xhigh')`, 또는 gpt-oss처럼 `{% if reasoning_effort is not defined %}{% set reasoning_effort = "medium" %}`), 그것도 없으면 omp 카탈로그나 계열 규칙의 기본값을 쓴다. 모두 없을 때만 `enable_thinking` 스위치가 있는 템플릿은 높음·보통 순, 그 외에는 보통·높음 순으로 고른다.
+- 템플릿이 단계를 스스로 채우고 `enable_thinking` 스위치가 없으면 그 모델은 추론을 끌 수 없다. 단계를 빼고 보내면 템플릿의 기본 단계로 추론하기 때문이다. 이런 모델은 `thinking.requiresEffort`로 등록한다. 그러면 omp가 `끔`을 단계 목록에서 빼고, 저장돼 있던 `끔`이나 추론 없이 보내는 보조 요청(자동 완성, 캡션, 규칙·지식 선택)에는 가장 낮은 단계를 적어 보낸다.
+- `anthropic-messages` 서버의 모델을 omp 카탈로그가 알면 추론 방식(`thinking.mode`)과 추론을 끌 수 있는지도 카탈로그를 따른다. 새 Claude 모델은 `anthropic-adaptive`만 받고 토큰 예산(`budget_tokens`)을 보내면 HTTP 400으로 거절하기 때문이다. OpenAI용 `compat` 값은 이 형식에 붙이지 않는다.
 - `anthropic-messages`로 등록한 사용자 지정 공급자에는 omp가 Claude 구독 로그인과 같은 요청 모양을 쓴다(`claude-cli` User-Agent, `anthropic-beta`, `?beta=true`, 시스템 프롬프트 앞의 청구 헤더와 식별 문구, `_`가 붙은 도구 이름). omp의 `resolveCustomModelIsOAuth` 규칙이고, `registerProvider`에는 이를 끄는 값이 없다.
 - 엔진 재연결과 공급자 확장 재등록 시 지원 목록을 다시 확인한다. 여러 대화와 로그인 도우미 중 먼저 요청한 목록이 늦게 도착해도 최신 목록을 덮어쓰지 않는다.
 - omp가 API 키를 읽는 환경 변수 이름까지 알려 주면 기본 공급자도 그 목록에 맞춘다. 지원이 끝난 키는 목록과 실행 환경에서 제외하되 저장한 값은 유지한다. 완전한 목록에 키 항목이 하나도 없는 경우와 조회 실패를 구분한다. 실패하면 마지막으로 저장한 목록을 사용하고, 저장한 목록도 없으면 `OmpProviderDefaults.json`을 사용한다.
@@ -803,7 +826,7 @@ omp --mode rpc --no-session --no-extensions --no-skills --no-rules -e <package>\
 | 채팅 화면 | `src/Pomp.WebUI/src/i18n/locales/<언어>.json` | `i18n/messages.ts`의 키 |
 
 - 화면의 번역 파일은 그 언어를 쓸 때만 불러온다. 마지막에 쓴 언어를 기억해 첫 화면부터 그 언어로 그린다.
-- 문구를 더하거나 바꾸면 13개 번역 파일도 고친다. `node tests/translations.mjs [언어]`가 빠진 문구, 남은 문구, 자리표시자 차이를 알려 준다.
+- 문구를 더하거나 바꾸면 13개 번역 파일도 함께 고쳐 누락·잔여 키와 자리표시자 일치를 유지한다.
 - 실제 로캘이 바뀌면 세션이 `host/hello`를 다시 보낸다. 페이지는 엔진 재시작 없이 언어를 바꾼다.
 - 이미 보낸 호스트 문구는 그때의 언어로 남는다.
 
@@ -1485,7 +1508,7 @@ WebView2 안의 키:
 - 안내 내용: 독립된 일을 `task`로 하위 에이전트에게 나눌 때, 각 할당에 담을 것, 결과를 VS에서 합치는 방법.
 - 글이 세션 안에서 바뀌지 않으므로 프롬프트 캐시를 깨지 않는다.
 - 사용자가 시작한 팀 실행은 팀 규칙(`extensions/teams.ts`)을 따르고, 이 안내는 그 규칙에 양보한다.
-- Ultra에서는 이 절 대신 Ultra 안내를 붙이고 호스트 툴 `delegate_task`·`task_status`·`task_cancel`을 켠다. 작업자의 역할과 모델은 호스트가 정한다. 팀 턴과 `task` 도구를 끈 대화에서는 켜지 않는다.
+- Ultra에서는 이 절 대신 Ultra 안내를 붙이고 호스트 툴 `delegate_task`·`task_status`·`task_cancel`을 켠다. 작업자의 역할과 모델은 사용자가 정한 서브모델 줄만 따른다. 모델이 역할을 고르는 인자는 없고, 안내문에 줄 목록을 적는다. 메시지에서 `@[agent:…]`·`@[team:…]`로 부르지 않은 omp `task`는 막고, Antigravity 자체 하위 에이전트는 항상 막는다. 팀 턴과 `task` 도구를 끈 대화에서는 켜지 않는다.
 
 ### 8.3 한 에이전트에게 보내기
 
@@ -1559,7 +1582,8 @@ WebView2 안의 키:
 | 전체 설정: 도구 > 옵션 > Pomp > 일반 > 컴퓨터 사용 | 컴퓨터 사용: 사용 안 함 / 대화마다 켜기 | 대화마다 켜기 |
 | | 브라우저 제어. 다시 시작할 때 적용 | 끔 |
 | | 화면 보기(캡처·창 목록)도 매번 확인 | 끔 |
-| 대화 | 채팅 입력창의 화면 입력 제어 버튼(Live 오른쪽). PC 전체에서 한 대화만 | 꺼짐. 엔진 재시작 때 꺼짐 |
+| | 여러 대화에서 동시에 화면 제어 | False |
+| 대화 | 채팅 입력창의 화면 입력 제어 버튼(Live 오른쪽). 기본은 PC 전체에서 한 대화만 | 꺼짐. 엔진 재시작 때 꺼짐 |
 | 에이전트·팀 | 하위 에이전트는 승인 창을 띄울 수 없으므로 화면·브라우저 제어 금지. 팀에서는 메인 대화만 승인받고 쓴다 | 고정 |
 
 **엔진 사실**
@@ -1613,7 +1637,14 @@ WebView2 안의 키:
 | 역할 | 만들기·편집·삭제·메시지. 엔진 내장 역할은 편집·복제. 맨 위의 POMP는 그림과 `APPEND_SYSTEM.md` 지시만 편집하고 삭제는 없다 |
 | 팀 | 만들기·편집·삭제·메시지 |
 | 조언자 | 기본 제공 코드 검토·테스트 검토와 직접 만든 조언자를 대화별로 켜고 끄기. 편집한 설정은 `WATCHDOG.yml`에 저장 |
-| 작업기록 | 위임한 작업의 진행 상황 확인, 작업별 중지, 끝난 기록 개별·전체 삭제. 역할의 진행 건수를 누르면 담당 작업만 표시 |
+
+**기록 탭**
+
+| 하위 화면 | 동작 |
+|---|---|
+| 에이전트 · 팀 | 작업 영역의 요청과 이 대화의 작업기록. 위임한 작업의 진행 상황 확인, 작업별 중지, 끝난 기록 개별·전체 삭제. 에이전트 탭에서 역할의 진행 건수를 누르면 담당 작업만 표시 |
+
+기록 탭의 숫자는 이 대화에서 실패하거나 중단된 백그라운드 에이전트 작업 중 아직 보지 않은 수다. 그 작업이 보이는 화면을 열면 사라진다.
 
 작업 탭의 **자동화**는 이벤트 규칙(알림·채팅·새 대화·워크플로, 이벤트·일정·직접 실행)과 프로젝트 훅을 한 표(자동화 규칙)와 실행 기록으로 다룬다. 일정은 대화 호스트가 30초마다 확인한다. 워크플로는 새 대화에 저장된 작업 목록을 적용한 뒤 시작한다([UI 프로토콜](ui-protocol.md#event-rules-between-agents-and-teams)).
 
@@ -1750,6 +1781,8 @@ Team { id, title, goal, members: string[], mode: 'lead' | 'parallel' | 'pipeline
 - `propose_knowledge` 도구 설명에는 비밀 정보나 검증되지 않은 내용을 넣지 말라고 적는다.
 - 제안은 사용자가 도구 탭 › 지식에서 수락하기 전에는 쓰이지 않는다.
 - `manage_knowledge`는 채팅에서 요청한 편집을 해당 지식 파일에 적용한다. 기존 지식은 ID·리비전·파일 해시로 확인해 다른 편집을 덮어쓰지 않는다. 열린 탭들은 변경 뒤 각자 선택한 지식으로 엔진 컨텍스트를 갱신한다.
+- Antigravity(ACP) 기본 대화도 `pomp-vs` MCP를 통해 `manage_knowledge`, `propose_knowledge`, `manage_skills`, `manage_mcp`, `present_case_feedback`, `request_goal_run`, `chat_sessions`를 같은 역할·도구 토글·프로젝트 정책·승인 규칙으로 제공한다. 위임 작업자와 CLI 하위 에이전트는 사용할 수 없고, 격리 팀 코디네이터는 이 중 읽기 전용인 `present_case_feedback`만 사용할 수 있다.
+- `manage_mcp`의 `test`에는 네이티브 `omp` 엔진이 필요하다. 저장한 설정 적용(`apply`)과 재시작(`restart`)은 독립 실행형 ACP에서도 가능하다.
 
 **편집기에서 추가한 코드**
 

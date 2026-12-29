@@ -63,11 +63,14 @@ namespace Pomp.Hosting
         private HostRun? _hostRun;
         // The mode the extension holds, as last sent: null for normal, empty while unknown. It forgets the mode on a session switch.
         private string? _hostModeSent = "";
+        // The worker slots the delegate_task description of a connection names; its handshake registers the tool without any.
+        // Read and written on the command queue only.
+        private (OmpConnection Connection, string List)? _describedSlots;
 
         private bool HasEngineCommandLocked(string name) => _availableCommands.OfType<JObject>()
             .Any(command => (string?)command["name"] == name && (string?)command["source"] == "extension");
 
-        private bool PersistentEndedLocked() => _hostMode is { Mode: "persistent", Phase: "expired" or "limited" };
+        private bool PersistentEndedLocked() => _hostMode is { HasPersistent: true, Phase: "expired" or "limited" };
 
         /// <summary>Offer the modes only after this engine reports the extension command.</summary>
         private bool HostModesAvailableLocked() =>
@@ -212,7 +215,7 @@ namespace Pomp.Hosting
 
         private async Task SetHostModeAsync(SessionModePayload request, OmpConnection connection, SessionInfoPayload original, CancellationToken epoch)
         {
-            if (request.Mode == "ultra")
+            if (request.HasUltra)
             {
                 RefreshPartnerDelegation();
                 lock (_stateLock) if (!CanUseHostUltraLocked()) throw new InvalidOperationException(ModeUnavailableMessage);
@@ -234,7 +237,7 @@ namespace Pomp.Hosting
             lock (_stateLock)
             {
                 CheckCurrentLocked();
-                if (request.Mode == "persistent") CheckHostThinkingLocked(request.PersistentThinking);
+                if (request.HasPersistent) CheckHostThinkingLocked(request.PersistentThinking);
                 EndHostRunLocked();
                 selected = AcpMode(request);
             }
@@ -380,7 +383,7 @@ namespace Pomp.Hosting
                     EndHostRunLocked();
                     // The limits in force now, not those of the selection: the timer, the extension and the page all follow this one.
                     var mode = _hostMode = HostModeViewLocked();
-                    var persistent = mode.Mode == "persistent";
+                    var persistent = mode.HasPersistent;
                     if (persistent) CheckHostThinkingLocked(mode.PersistentThinking);
                     var start = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     var run = _hostRun = new HostRun(turn, connection, start, persistent ? start + mode.DurationMinutes!.Value * 60000L : (long?)null);
@@ -487,7 +490,7 @@ namespace Pomp.Hosting
             lock (_stateLock)
             {
                 if (run != _hostRun || run.Limit != null) return;
-                limited = _hostMode is { Mode: "persistent", TokenLimit: > 0 } mode && RunTokensLocked(run) >= mode.TokenLimit;
+                limited = _hostMode is { HasPersistent: true, TokenLimit: > 0 } mode && RunTokensLocked(run) >= mode.TokenLimit;
                 var now = Stopwatch.GetTimestamp();
                 if (!limited && (publishNow || now - run.LastPublishTick >= Stopwatch.Frequency))
                 {
@@ -566,7 +569,7 @@ namespace Pomp.Hosting
             if (message is not ("pomp-mode-resting:1" or "pomp-mode-resting:0")) return false;
             SessionInfoPayload? info = null;
             lock (_stateLock)
-                if (_hostRun is { Limit: null } run && ReferenceEquals(origin, run.Connection) && _hostMode?.Mode == "persistent")
+                if (_hostRun is { Limit: null } run && ReferenceEquals(origin, run.Connection) && _hostMode?.HasPersistent == true)
                 {
                     run.Phase = message == "pomp-mode-resting:1" ? "resting" : "running";
                     info = PublishHostModeLocked();
@@ -601,7 +604,7 @@ namespace Pomp.Hosting
             {
                 ["mode"] = mode.Mode, ["provider"] = _info.Model!.Provider, ["model"] = _info.Model.Id, ["inherit"] = ModePolicy.Inherit,
             };
-            if (mode.Mode == "persistent")
+            if (mode.HasPersistent)
             {
                 payload["clock"] = "pomp";
                 if (_hostRun?.Deadline is long deadline) payload["deadline"] = deadline;
@@ -611,7 +614,7 @@ namespace Pomp.Hosting
                     payload["thinkingBefore"] = _hostThinkingBefore;
                 }
             }
-            if (mode.Mode == "ultra" && mode.UltraWorkers is { } workers)
+            if (mode.HasUltra && mode.UltraWorkers is { } workers)
             {
                 if (mode.UltraWorker != null) payload["ultraWorker"] = mode.UltraWorker;
                 payload["ultraWorkers"] = new JArray(workers.Select(worker =>
@@ -634,11 +637,13 @@ namespace Pomp.Hosting
         {
             bool normal;
             string json;
+            List<UltraWorkerEntry>? slots;
             lock (_stateLock)
             {
                 if (!ReferenceEquals(connection, _epochConnection) || _hostMode == null || _info.Model == null) return;
                 var mode = selection ?? HostModeViewLocked();
                 normal = mode.Mode == "normal";
+                slots = mode.HasUltra ? mode.UltraWorkers : null;
                 json = HostModeCommandLocked(mode).ToString(Formatting.None);
                 // Without the extension there is nothing that could still follow another mode.
                 if (normal ? _hostModeSent == null || !HasEngineCommandLocked(ModeCommand) : !starting && _hostModeSent == json) return;
@@ -650,6 +655,7 @@ namespace Pomp.Hosting
                     _options.Bridge.DefaultCommandTimeout, token).ConfigureAwait(false);
                 if (!HasExtensionCommand(commands, ModeCommand)) throw new InvalidOperationException(ModeUnavailableMessage);
             }
+            if (slots != null) await DescribeWorkerSlotsAsync(connection, slots, token).ConfigureAwait(false);
             // Until the answer nobody knows which mode the extension follows.
             lock (_stateLock) if (ReferenceEquals(connection, _epochConnection)) _hostModeSent = "";
             var response = await connection.SendCommandAsync(OmpCommands.Prompt("/" + ModeCommand + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(json))),
@@ -658,6 +664,19 @@ namespace Pomp.Hosting
                 throw new InvalidOperationException(PompLanguage.Pick("추론 모드를 바꾸지 못했어요.", "Could not change the reasoning mode.") +
                     (string.IsNullOrWhiteSpace(response.Error) ? "" : " " + StripTerminalEscapes(response.Error!)));
             lock (_stateLock) if (ReferenceEquals(connection, _epochConnection)) _hostModeSent = normal ? null : json;
+        }
+
+        /// <summary>Re-sends the host's tools so that delegate_task names the slots in force; omp keeps which of them are switched on.</summary>
+        private async Task DescribeWorkerSlotsAsync(OmpConnection connection, IReadOnlyList<UltraWorkerEntry> slots, CancellationToken token)
+        {
+            var list = HostControlTools.SlotList(slots);
+            if (_describedSlots is { } described && ReferenceEquals(described.Connection, connection) && described.List == list) return;
+            var tools = _registry.GetDefinitions().Concat(HostControlTools.NativeDefinitions(_environment is IDesktopControl, slots)).ToList();
+            var response = await connection.SendCommandAsync(OmpCommands.SetHostTools(tools), _options.Bridge.DefaultCommandTimeout, token).ConfigureAwait(false);
+            if (!response.Success)
+                throw new InvalidOperationException(PompLanguage.Pick("추론 모드를 바꾸지 못했어요.", "Could not change the reasoning mode.") +
+                    (string.IsNullOrWhiteSpace(response.Error) ? "" : " " + StripTerminalEscapes(response.Error!)));
+            _describedSlots = (connection, list);
         }
 
         /// <summary>Between messages a failure is only logged: the next message sends the mode again, and is refused when that fails too.</summary>

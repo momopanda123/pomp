@@ -112,6 +112,7 @@ namespace Pomp.Hosting
             session.AgentRosterChanged += OnAgentRosterChanged;
             session.KnowledgeStoreMutated += OnKnowledgeStoreMutated;
             session.RelayHost = this;
+            session.RelayUndelivered = KeepRelayOutcome;
             session.AutomationHost = this;
             session.AcpLogoutRequested = DisconnectAllAcpTabs;
             session.RelayChanged += OnRelayChanged;
@@ -394,10 +395,11 @@ namespace Pomp.Hosting
                 });
                 return;
             }
-            if ((message.Type == UiMessageTypes.ChatSend || message.Type == UiMessageTypes.ChatSteer || message.Type == UiMessageTypes.ChatStop)
+            if (message.Type is UiMessageTypes.ChatSend or UiMessageTypes.ChatSteer or UiMessageTypes.ChatStop or UiMessageTypes.BtwAsk or UiMessageTypes.BtwCancel
                 && message.Payload?["sessionId"] is JToken expected && (expected.Type != JTokenType.String || (string?)expected != owner.ConversationId))
             {
-                if (message.Type != UiMessageTypes.ChatStop) RejectLateSend((IUiChannel)sender!, message);
+                if (message.Type is UiMessageTypes.ChatSend or UiMessageTypes.ChatSteer) RejectLateSend((IUiChannel)sender!, message);
+                else if (message.Type == UiMessageTypes.BtwAsk) RejectLateQuestion((IUiChannel)sender!, message);
                 return;
             }
             proxy.Deliver(message);
@@ -407,6 +409,10 @@ namespace Pomp.Hosting
             _ = page.PostAsync(new UiMessage(UiMessageTypes.Error, new UiErrorInfo { Code = "queue_rejected",
                 ClientMessageId = message.Payload.GetString("clientMessageId"), Retryable = false,
                 Message = PompLanguage.Pick("대화가 바뀌어 메시지를 보내지 않았어요.", "The conversation changed; the message was not sent.") }));
+
+        private static void RejectLateQuestion(IUiChannel page, UiMessage message) =>
+            _ = page.PostAsync(new UiMessage(UiMessageTypes.BtwReply, new BtwReplyPayload { RequestId = message.Payload.GetString("requestId") ?? "", Ok = false,
+                Error = PompLanguage.Pick("대화가 바뀌어 질문하지 않았어요. 다시 질문해 주세요.", "The conversation changed; the question was not asked. Ask it again.") }));
 
         /// <summary>
         /// A command from a page that still shows the previous conversation was meant for that one, and most commands name none (a model
@@ -430,6 +436,9 @@ namespace Pomp.Hosting
                 case UiMessageTypes.ChatSend:
                 case UiMessageTypes.ChatSteer:
                     RejectLateSend(page, message);
+                    return true;
+                case UiMessageTypes.BtwAsk:
+                    RejectLateQuestion(page, message);
                     return true;
                 case UiMessageTypes.SessionNew:
                 case UiMessageTypes.SessionHistory when message.Payload.GetString("action") == "switch":
@@ -1217,7 +1226,7 @@ namespace Pomp.Hosting
         /// <param name="unattended">An automation run's new tab: its engine starts without Q&amp;A (<see cref="PompSession.PrepareUnattended"/>).</param>
         private async Task<(PompSession Session, bool Created)> OpenChildAsync(string root, string? id, ConversationPartnerPayload? partner,
             PompSession? existing, CancellationToken epoch, string? slot = null, string? file = null, bool unattended = false,
-            bool acp = false, string? modelId = null, bool allowAcp = true, bool explicitModel = false)
+            bool acp = false, string? modelId = null, bool allowAcp = true, bool explicitModel = false, bool background = false)
         {
             var destination = existing ?? (id == null ? null : Find(root, id));
             epoch.ThrowIfCancellationRequested();
@@ -1238,6 +1247,8 @@ namespace Pomp.Hosting
                 if (file == null) id = null; // An empty omp conversation has no journal.
             }
             lock (_gate) destination = CreateChild();
+            // Before it starts: the conversation it reports must not take its partner's tab.
+            if (background) destination.SetHiddenBackground(true);
             try
             {
                 destination.InitializeConversation(root, id, file, partner, slot, acp, modelId, explicitModel);

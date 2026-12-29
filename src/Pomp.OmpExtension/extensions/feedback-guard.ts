@@ -11,6 +11,9 @@ export default function feedbackGuard(pi: ExtensionAPI): void {
     if (event.toolName === 'present_case_feedback' && ctx.agent?.kind !== 'main') {
       return { block: true, reason: 'Present case feedback from the main conversation only. Subagents must return their cases to the parent; unknown caller identity is refused.' };
     }
+    if (event.toolName === 'chat_sessions' && event.input?.action === 'send' && ctx.agent?.kind !== 'main') {
+      return { block: true, reason: 'Send to another chat session from the main conversation only. Subagents report to the parent; unknown caller identity is refused.' };
+    }
     // The goal card asks the user to spend model usage: only the conversation the user is in may ask.
     if (event.toolName === 'request_goal_run' && ctx.agent?.kind !== 'main') {
       return { block: true, reason: 'Ask for a goal run from the main conversation only. Subagents report to the parent; unknown caller identity is refused.' };

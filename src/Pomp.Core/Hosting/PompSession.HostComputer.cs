@@ -22,6 +22,7 @@ namespace Pomp.Hosting
         {
             internal object? Grant;
             internal DesktopSnapshot? Screen;
+            internal long Inputs;
             /// <summary>omp's own policy asks for every computer call: the host's confirmation stands in for that prompt until the request ends.</summary>
             internal volatile bool Confirm;
         }
@@ -34,6 +35,12 @@ namespace Pomp.Hosting
             internal readonly CancellationTokenSource Stop = new CancellationTokenSource();
             internal bool Busy;
         }
+
+        private DesktopTurn SharedDesktop => DesktopTurn.For(ComputerStateRoot);
+
+        // A late event of a closing conversation must not register it again after DisposeComputerOwner.
+        private void NoteUserIsAsked(object? sender, EventArgs e) =>
+            SharedDesktop.UpdateWaiting(this, () => !_disposeCts.IsCancellationRequested && _ui.PendingRequestCount != 0);
 
         // Under _computerLock.
         private NativeDesktopGrant? _nativeDesktop;
@@ -64,6 +71,7 @@ namespace Pomp.Hosting
             var confirm = slot.Confirm || ConfirmDesktopAction(capture);
             DesktopInput? input = null;
             var frame = ReferenceEquals(slot.Grant, grant) ? slot.Screen : null;
+            var inputs = slot.Inputs;
             if (!capture)
             {
                 if (inputRefusal() is string refusal) return HostToolResult.Error(refusal);
@@ -85,21 +93,33 @@ namespace Pomp.Hosting
                 if (!decision.IsAllowed) return HostToolResult.Error("Desktop action declined.");
             }
             RequireAcpWorkspace(ConversationRoot);
-            if (token.IsCancellationRequested || !canControl() || (!confirm && ConfirmDesktopAction(capture)))
-                return HostToolResult.Error(unavailable);
-            // The project policy may have changed while the user decided.
-            if (ProjectExecutionPolicy.CheckTool(ConversationRoot, HostControlTools.Computer, args) is string denied) return HostToolResult.Error(denied);
             var desktop = (IDesktopControl)_environment;
-            if (input != null)
+            var turn = SharedDesktop;
+            DesktopSnapshot? screen = null;
+            // Consent, approval mode and project policy can change while the user decides or another conversation has its turn.
+            var refused = turn.Run(() =>
             {
+                if (token.IsCancellationRequested || !canControl() || (!confirm && ConfirmDesktopAction(capture))) return unavailable;
+                if (turn.OtherIsWaiting(this)) return "Another conversation is waiting for the user's answer. Try again after it.";
+                if (ProjectExecutionPolicy.CheckTool(ConversationRoot, HostControlTools.Computer, args) is string denied) return denied;
+                if (input == null)
+                {
+                    inputs = turn.Inputs;
+                    screen = desktop.Capture(token);
+                    return null;
+                }
+                if (inputs != turn.Inputs) return "Another conversation used the desktop. Take a new screenshot before sending input.";
+                turn.Inputs = inputs + 1;
                 desktop.Input(frame!, input, token);
-                return HostToolResult.Text("OK");
-            }
-            var screen = desktop.Capture(token);
+                return null;
+            }, token);
+            if (refused != null) return HostToolResult.Error(refused);
+            if (screen == null) return HostToolResult.Text("OK");
             var data = Convert.ToBase64String(screen.Jpeg);
             if (token.IsCancellationRequested || !canControl()) return HostToolResult.Error(unavailable);
             slot.Grant = grant;
             slot.Screen = screen;
+            slot.Inputs = inputs;
             return new HostToolResult(new[]
             {
                 HostToolContent.FromText($"{screen.Width} × {screen.Height} pixels; origin: top left."),

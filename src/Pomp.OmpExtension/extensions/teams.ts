@@ -25,7 +25,8 @@ interface TeamData {
 const ID_REGEX = /^[a-z0-9-]{2,40}$/;
 const MAX_TEAM_BYTES = 32 * 1024;
 const STRUCTURED_AGENT_MENTION = /@\[agent:([a-z0-9-]{2,40})\]/gi;
-const STRIPPED_TAG_BLOCKS = /<(pomp_file_reference|pomp_code_reference|vs_context|pomp_knowledge|pomp_request_files|team_knowledge|pomp_read_only)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const STRUCTURED_TEAM_MENTION = /@\[team:([a-z0-9-]{2,40})\]/gi;
+const STRIPPED_TAG_BLOCKS = /<(pomp_file_reference|pomp_code_reference|vs_context|pomp_knowledge|pomp_request_files|team_knowledge|pomp_read_only|pomp_stopped_reply)\b[^>]*>[\s\S]*?<\/\1>/gi;
 const ATTACHED_PATHS = /^\s*Attached workspace references, highest priority first\. [^\r\n]*\r?\n(?:- [^\r\n]+(?:\r?\n|$))+/u;
 const KOREAN_PARTICLE_STARTS = new Set(['은', '는', '이', '가', '을', '를', '에', '한', '께', '야', '아', '님', '와', '과', '도', '만', '로', '으']);
 
@@ -67,7 +68,7 @@ export function resolveActiveTeamMembers(
 ): string[] {
   if (!mentionOnlyMembers?.length) return [...members];
   const mentionOnly = new Set(mentionOnlyMembers.map((m) => m.toLowerCase()));
-  const cleaned = userMessage ? userMessage.replace(STRIPPED_TAG_BLOCKS, ' ').replace(ATTACHED_PATHS, '') : '';
+  const cleaned = typedText(userMessage);
   const mentioned = new Set<string>();
   for (const match of cleaned.matchAll(STRUCTURED_AGENT_MENTION)) {
     if (match[1]) mentioned.add(match[1].toLowerCase());
@@ -92,6 +93,36 @@ export function resolveActiveTeamMembers(
     const key = member.toLowerCase();
     return !mentionOnly.has(key) || mentioned.has(key);
   });
+}
+
+/** The message without what POMP attached to it: only the user's own words name anyone. */
+export function typedText(message: string): string {
+  return message ? message.replace(STRIPPED_TAG_BLOCKS, ' ').replace(ATTACHED_PATHS, '') : '';
+}
+
+function findTeamFile(teamId: string, solutionRoot: string): string | undefined {
+  const userAppData = process.env.APPDATA || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, 'AppData', 'Roaming') : '');
+  return [path.join(solutionRoot, '.pomp', 'teams', `${teamId}.json`),
+    ...(userAppData ? [path.join(userAppData, 'Pomp', 'teams', `${teamId}.json`)] : [])].find(file => fs.existsSync(file));
+}
+
+function teamLists(teamId: string, agent: string, solutionRoot: string): boolean {
+  const file = findTeamFile(teamId, solutionRoot);
+  if (!file || !directPath(file)) return false;
+  try {
+    if (fs.statSync(file).size > MAX_TEAM_BYTES) return false;
+    const team = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) as Partial<TeamData> | null;
+    return team?.id === teamId && Array.isArray(team.members) && team.members.includes(agent) && !team.mentionOnlyMembers?.includes(agent);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the user's words ask for this agent: its `@[agent:…]` or typed @name or @title, or an `@[team:…]` it always works in. */
+export function namesAgent(message: string, agent: string, solutionRoot: string): boolean {
+  const title = resolveRole(agent, solutionRoot)?.title;
+  if (resolveActiveTeamMembers([agent], [agent], title ? [{ name: agent, title }] : [], message).length) return true;
+  return [...typedText(message).matchAll(STRUCTURED_TEAM_MENTION)].some(match => teamLists(match[1]!.toLowerCase(), agent, solutionRoot));
 }
 
 export function approvalTasks(input: unknown): { agent: string; task: string }[] | undefined {
@@ -192,17 +223,7 @@ export default function teams(pi: ExtensionAPI): void {
       const userMessage = (match[2] ?? '').replace(/^--(?:new|continue(?:\s+\S+)?)(?:\s+|$)/, '');
 
       const solutionRoot = readVsState()?.solutionRoot ?? process.env.POMP_SOLUTION_ROOT ?? ctx.cwd;
-      const projectTeamFile = path.join(solutionRoot, '.pomp', 'teams', `${teamId}.json`);
-      const userAppData = process.env.APPDATA || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, 'AppData', 'Roaming') : '');
-      const userTeamFile = userAppData ? path.join(userAppData, 'Pomp', 'teams', `${teamId}.json`) : undefined;
-
-      let teamFilePath: string | null = null;
-      if (fs.existsSync(projectTeamFile)) {
-        teamFilePath = projectTeamFile;
-      } else if (userTeamFile && fs.existsSync(userTeamFile)) {
-        teamFilePath = userTeamFile;
-      }
-
+      const teamFilePath = findTeamFile(teamId, solutionRoot);
       if (!teamFilePath) {
         ctx.ui.notify(`Team not found: ${teamId}`, 'warning');
         return;

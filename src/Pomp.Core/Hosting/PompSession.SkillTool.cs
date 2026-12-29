@@ -232,7 +232,7 @@ namespace Pomp.Hosting
                 }
                 token.ThrowIfCancellationRequested(); owner.CheckResourceToolContext(context); CheckPolicy();
                 var permission = new PermissionRequest { Kind = ResolvePermission(call), Source = PermissionSource.HostTool, ToolName = Definition.Name,
-                    RequiresUserDecision = true, CanRemember = false, Target = target, Title = $"POMP skills: {action} {name}?", Message = impact, Diff = preview };
+                    RequiresUserDecision = false, CanRemember = false, Target = target, Title = $"POMP skills: {action} {name}?", Message = impact, Diff = preview };
                 return new Approved(permission, async ct =>
                 {
                     // A switch is keyed by name, so a removed, replaced or newly shadowed row must not consume the old approval.
@@ -286,7 +286,7 @@ namespace Pomp.Hosting
                     {
                         try
                         {
-                            if (toggle) owner.RewriteLiveOverlay();
+                            if (toggle && !owner.IsAcp) owner.RewriteLiveOverlay();
                             await owner.RefreshSkillsAsync().ConfigureAwait(false);
                         }
                         catch (Exception ex) when (IsResourceFailure(ex))
@@ -296,7 +296,8 @@ namespace Pomp.Hosting
                         }
                     }
                     return Json(new JObject { ["action"] = action, ["name"] = name, ["scope"] = toggle ? "pc" : scope, ["changed"] = changed,
-                        ["notice"] = changed ? "Saved. Engine skill discovery catches up after this reply." : "The switch already had the requested value." });
+                        ["notice"] = !changed ? "The switch already had the requested value." :
+                            owner.IsAcp ? "Saved. Antigravity sees the updated skill list on the next turn." : "Saved. Engine skill discovery catches up after this reply." });
                 });
             }
 

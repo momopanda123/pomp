@@ -37,6 +37,13 @@ namespace Pomp.Hosting
             internal bool ManagedPlan;
             private bool _incompleteUser;
             private readonly Dictionary<string, Tool> _tools = new Dictionary<string, Tool>(StringComparer.Ordinal);
+            // This request's calls, oldest first, also after they ended: what a side question is told about them.
+            private readonly List<AcpToolNote> _notes = new List<AcpToolNote>();
+            private const int MaxToolNotes = 60;
+            // The latest model call ended with reply text. See WatchHeldPrompt.
+            private bool _replied;
+            private int _heldSerial;
+            private Timer? _held;
             private string? _anonymous, _historyTurn, _userId, _replyId, _workerMessageId, _workerRemoteId;
             private StringBuilder? _user, _reply;
             private bool _replaying, _workerFailed;
@@ -70,6 +77,8 @@ namespace Pomp.Hosting
             {
                 lock (_sync)
                 {
+                    Working();
+                    _notes.Clear();
                     _contextRevision = _client.ContextRevision;
                     _reportedOutput = null;
                     long tokens = 0;
@@ -97,6 +106,7 @@ namespace Pomp.Hosting
                 {
                     // The CLI may omit or reuse messageId after steering. A branch taken before the
                     // steer must not include text that arrived after this user bubble.
+                    Working();
                     _owner.RecordAcpSteer(turn, message, steerId);
                     _steer++;
                     _anonymous = null;
@@ -132,6 +142,49 @@ namespace Pomp.Hosting
 
             private static double? Milliseconds(long ticks) => ticks > 0 ? ticks * 1000.0 / Stopwatch.Frequency : null;
 
+            private void Working()
+            {
+                _replied = false;
+                _heldSerial++;
+                _held?.Dispose();
+                _held = null;
+            }
+
+            // Only the answer to session/prompt ends a turn, and agy can hold it back long after its reply: while a command it
+            // moved to the background still runs, or without telling why. usage_update ends a model call, so reply text followed
+            // by one, and by no tool call, is a complete reply. Silence proves nothing more: never end the turn here, because
+            // a cancel would also end the work agy waits for. Say what keeps the turn open instead.
+            private void WatchHeldPrompt()
+            {
+                if (!_replied || _held != null) return;
+                var serial = _heldSerial;
+                _held = new Timer(_ => ReportHeldPrompt(serial), null, AcpHeldPromptDelay, Timeout.InfiniteTimeSpan);
+            }
+
+            private void ReportHeldPrompt(int serial)
+            {
+                lock (_sync)
+                {
+                    if (serial != _heldSerial) return;
+                    Working();
+                    lock (_owner._stateLock)
+                        if (_owner._acpRun is not { Prompting: true } run || run.Projection != this || run.Turn.StopRequested || run.Stop.IsCancellationRequested) return;
+                    var commands = _tools.Values.Select(tool => tool.Args.GetString("CommandLine") ?? tool.Args.GetString("command"))
+                        .Where(command => !string.IsNullOrWhiteSpace(command)).Select(command => "- " + LimitPlanText(OneLine(command!), 160)).Take(5).ToList();
+                    _owner.PostNotice("info", commands.Count == 0
+                        ? PompLanguage.Pick("답변은 끝났지만 Antigravity가 요청을 끝내지 않았어요. 백그라운드 작업이나 하위 에이전트가 남아 있을 수 있어요. 기다리지 않으려면 중지를 누르세요.",
+                            "The reply is complete, but Antigravity has not ended this request. A background task or subagent may still be running. To stop waiting, select Stop.")
+                        : PompLanguage.Pick("답변은 끝났지만 Antigravity가 실행 중인 명령을 기다리고 있어요. 명령이 끝나면 답변이 이어질 수 있어요.\n{0}\n기다리지 않으려면 중지를 누르세요. 실행 중인 명령도 종료돼요.",
+                            "The reply is complete, but Antigravity is waiting for a running command. It may continue when the command ends.\n{0}\nTo stop waiting, select Stop. This also ends the command.",
+                            string.Join("\n", commands)));
+                }
+            }
+
+            internal AcpToolNote[] ToolNotes()
+            {
+                lock (_sync) return _notes.Select(note => note.Copy()).ToArray();
+            }
+
             internal void Update(JObject update)
             {
                 lock (_sync)
@@ -163,6 +216,8 @@ namespace Pomp.Hosting
                             if (_replaying && _historyTurn == null) StartReplayTurn("");
                             if (type == "tool_call" || type == "tool_call_update")
                             {
+                                // Progress of a command left in the background does not resume the agent; its end does.
+                                if (type == "tool_call" || update.GetString("status") is "completed" or "failed" or "cancelled") Working();
                                 _anonymous = null;
                                 PauseGeneration();
                                 ProjectTool(update);
@@ -180,6 +235,7 @@ namespace Pomp.Hosting
                             {
                                 _owner.ObserveAcpTokens(_client, AcpUsage.TurnTokens(update));
                                 _owner.PublishAcpUsage(_client);
+                                WatchHeldPrompt();
                             }
                             return;
                         case "session_info_update":
@@ -243,6 +299,8 @@ namespace Pomp.Hosting
                 message.End.OutputTokens = AcpUsage.MessageOutput(update) ?? message.End.OutputTokens;
                 message.End.GenerationDurationMs = AcpUsage.Duration(update) ?? message.End.GenerationDurationMs;
                 if (text.Length == 0) return;
+                Working();
+                _replied = !thinking && !_replaying;
                 if (!_replaying && _generating != message)
                 {
                     if (_generating != null) PauseGeneration();
@@ -402,6 +460,7 @@ namespace Pomp.Hosting
                 internal JObject? Args;
                 internal string Text = "";
                 internal AcpDiskEdit? Edit;
+                internal AcpToolNote? Note;
             }
 
             private bool _workerEnded;
@@ -458,17 +517,38 @@ namespace Pomp.Hosting
                 }
                 var rawName = update.GetString("name");
                 if (!string.IsNullOrEmpty(rawName)) tool!.RawName = rawName;
-                var title = rawName ?? update.GetString("title");
-                if (title != null) tool!.Title = title is "choose_edit_plan" or "ask" ? "Antigravity: " + title : LimitPlanText(title, 500);
                 if (update["rawInput"] is JObject args) tool!.Args = Pomp.Internal.JsonExtensions.Compact(args, 1500);
+                var title = rawName ?? update.GetString("title");
                 changed = first || title != null || update["rawInput"] is JObject;
+                // Under omp's name the page shows the cases themselves. The wrapper's arguments can arrive after its name.
+                if (changed && tool!.RawName != null && PresentsCases(tool.RawName, tool.Args)) title = "present_case_feedback";
+                if (title != null) tool!.Title = title is "choose_edit_plan" or "ask" ? "Antigravity: " + title : LimitPlanText(title, 500);
                 return tool!;
+            }
+
+            private static bool PresentsCases(string name, JObject? args)
+            {
+                var host = AcpToolPolicy.HostTool(name, args ?? new JObject());
+                // agy's own wrapper spells its fields ServerName and ToolName.
+                if (host == null && args != null && AcpToolPolicy.NormalizeToolName(name) == "call_mcp_tool")
+                    host = AcpToolPolicy.PermissionHostTool(new JObject { ["name"] = name, ["rawInput"] = args })?.Host;
+                return host == "present_case_feedback";
             }
 
             private void ProjectTool(JObject update)
             {
                 if (update.GetString("toolCallId") is not string id) return;
                 var tool = TrackTool(id, update, out var changed);
+                if (tool.Note == null)
+                {
+                    if (_notes.Count == MaxToolNotes) _notes.RemoveAt(0);
+                    _notes.Add(tool.Note = new AcpToolNote());
+                }
+                if (changed)
+                {
+                    tool.Note.Name = tool.Title;
+                    if (update["rawInput"] is JObject) tool.Note.Input = LimitPlanText(tool.Args!.ToString(Formatting.None), 400);
+                }
                 if (changed)
                     _owner._ui.Post(UiMessageTypes.ChatToolStart, new ChatToolStartPayload { ToolCallId = tool.Id, ToolName = tool.Title, Args = tool.Args });
                 // The image belongs to the model, not the transcript or its raw-output fallback.
@@ -492,8 +572,13 @@ namespace Pomp.Hosting
                     _owner._ui.Post(UiMessageTypes.ChatToolUpdate, new ChatToolUpdatePayload { ToolCallId = tool.Id, Text = text });
             }
 
-            private void EndTool(Tool tool, bool failed, string text) => _owner._ui.Post(UiMessageTypes.ChatToolEnd,
-                new ChatToolEndPayload { ToolCallId = tool.Id, ToolName = tool.Title, IsError = failed, ResultText = text });
+            private void EndTool(Tool tool, bool failed, string text)
+            {
+                tool.Note!.Status = failed ? "failed" : "completed";
+                tool.Note.Result = text.Length == 0 ? null : TextUtil.Truncate(text, 400);
+                _owner._ui.Post(UiMessageTypes.ChatToolEnd,
+                    new ChatToolEndPayload { ToolCallId = tool.Id, ToolName = tool.Title, IsError = failed, ResultText = text });
+            }
 
             internal async Task<JToken> RequestPermissionAsync(JObject parameters, CancellationToken token)
             {
@@ -508,7 +593,7 @@ namespace Pomp.Hosting
                 if (_owner.AcpPermissionGate(_client, call, trackedName) is not { } gate)
                     return new JObject { ["outcome"] = new JObject { ["outcome"] = "cancelled" } };
                 // ACP can request permission before emitting a tool_call.
-                lock (_sync) PauseGeneration();
+                lock (_sync) { Working(); PauseGeneration(); }
                 try
                 {
                     return await RequestPermissionAsync(parameters, token, turn, () => ReferenceEquals(_owner._acpClient, _client), null, gate).ConfigureAwait(false);
@@ -589,6 +674,7 @@ namespace Pomp.Hosting
             private void StartReplayTurn(string text)
             {
                 _historyTurn = NextId();
+                _notes.Clear();
                 // Replay describes the whole session, never add it on top of a reported snapshot.
                 _contextRevision = 0;
                 _contextTokens = EstimateTokens(text);
@@ -622,6 +708,7 @@ namespace Pomp.Hosting
             {
                 lock (_sync)
                 {
+                    Working();
                     PauseGeneration();
                     output ??= _reportedOutput;
                     generationMs ??= Milliseconds(_generationTicks);

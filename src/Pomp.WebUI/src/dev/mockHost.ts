@@ -44,7 +44,7 @@
 import type { ComposerInputElement } from '../components/AttachmentInputElement';
 import { canDeleteBackgroundJob, DEFAULT_SHORTCUTS, LOCAL_SERVER_APIS, MODEL_ROLES } from '../protocol';
 import { resolveRoles } from '../agentRoster';
-import { ACP_PROVIDER } from '../setup';
+import { ACP_PROVIDER, hasPersistent, hasUltra } from '../setup';
 import type {
   AgentsCommand,
   ApprovalMode,
@@ -1137,12 +1137,12 @@ export function installMockHost(): void {
       return;
     }
     const mode = modes.get(sessionId);
-    if (mode?.mode === 'persistent') {
+    if (mode && hasPersistent(mode.mode)) {
       mode.phase = 'running';
       mode.startedAt = Date.now();
       mode.deadline = mode.startedAt + (mode.durationMinutes ?? mode.maxMinutes) * 60000;
     }
-    const ultra = mode?.mode === 'ultra' ? mode : undefined;
+    const ultra = hasUltra(mode?.mode) ? mode : undefined;
     if (ultra) Object.assign(ultra, { phase: 'running', startedAt: Date.now(), tokens: 1_900 });
     tokens += 1_900;
     post('chat/turnStarted', { promptId, clientMessageId: input.clientMessageId, text: input.text, attachments: input.attachments, requestFiles: input.requestFiles, editorContext: input.includeEditorContext ? { path: 'src/Pomp.Sample/Program.cs', startLine: 20, endLine: 45, caretLine: 22 } : undefined, team: input.team, agent: input.agent, agentInstance: input.agentInstance, main: !input.team && !input.agent && !input.agentInstance ? true : undefined });
@@ -2627,7 +2627,11 @@ export function installMockHost(): void {
         }
         if (model.provider !== ACP_PROVIDER) nativeSelection = { model, thinkingLevel };
         model = { provider: chosen.provider, id: chosen.id, name: chosen.name };
-        if (modes.get(sessionId)?.mode !== 'ultra') modes.delete(sessionId);
+        {
+          const kept = modes.get(sessionId);
+          if (!hasUltra(kept?.mode)) modes.delete(sessionId);
+          else if (kept!.mode !== 'ultra') modes.set(sessionId, { ...normalMode, mode: 'ultra', ultraWorker: kept!.ultraWorker, ultraThinking: kept!.ultraThinking, ultraWorkers: kept!.ultraWorkers });
+        }
         ensureModelAndLevel();
         // The host answers first (still with the previous session values for a moment); session/info follows.
         postSetup(requestId);
@@ -3292,11 +3296,12 @@ export function installMockHost(): void {
             break;
           }
           const mode: SessionMode = { ...normalMode, mode: cmd.mode };
-          if (cmd.mode === 'ultra') {
+          if (hasUltra(cmd.mode)) {
             mode.ultraWorker = cmd.ultraWorker;
             mode.ultraThinking = cmd.ultraThinking;
             mode.ultraWorkers = cmd.ultraWorkers;
-          } else if (cmd.mode === 'persistent') {
+          }
+          if (hasPersistent(cmd.mode)) {
             mode.persistentThinking = cmd.persistentThinking;
             mode.durationMinutes = cmd.maxMinutes;
             mode.phase = 'ready';

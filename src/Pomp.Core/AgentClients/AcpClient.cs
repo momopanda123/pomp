@@ -43,6 +43,11 @@ namespace Pomp.AgentClients
         internal string? AppendedInstructions => _sessionMeta.GetObject("antigravity").GetObject("systemPrompt").GetString("append");
         // An empty session/new need not appear in session/list after the CLI exits.
         internal bool CanResume { get; private set; }
+        /// <summary>
+        /// The CLI's whole list for this workspace does not name the session to open. A failed or unreadable list, a session listed for
+        /// another workspace and a refused session/load are not that.
+        /// </summary>
+        internal bool SessionMissing { get; private set; }
         internal (DateTime? Created, DateTime? Updated, DateTime? LastMessage) BeforeLoadUtc { get; private set; }
         private bool _disposed;
         private Turn? _turn;
@@ -69,8 +74,9 @@ namespace Pomp.AgentClients
         private AcpConnection Connection => _connection ?? throw new InvalidOperationException(PompLanguage.Pick(
             "Antigravity CLI에 연결되지 않았어요.", "Antigravity CLI is not connected."));
 
+        /// <param name="replaceMissing">Asked when the session is <see cref="SessionMissing"/>: whether to open a new one instead.</param>
         public async Task OpenAsync(string root, string? sessionId, bool allowLogin, AcpMcpServer mcp, CancellationToken token,
-            bool resumeIfAvailable = false, Func<bool, bool, IReadOnlyList<JObject>>? extraMcpServers = null)
+            bool resumeIfAvailable = false, Func<bool, bool, IReadOnlyList<JObject>>? extraMcpServers = null, Func<bool>? replaceMissing = null)
         {
             token.ThrowIfCancellationRequested();
             var mcpServer = mcp.Descriptor;
@@ -143,31 +149,36 @@ namespace Pomp.AgentClients
                             mcpServers.Add(extra);
                     }
                 }
-                try
+                async Task BindAsync()
                 {
-                    await BindSessionAsync(sessionId, mcpServers, token).ConfigureAwait(false);
-                }
-                catch (AcpRpcException error) when (resumeIfAvailable && sessionId != null && error.Code == -32002)
-                {
-                    // Only an in-place model switch may lose its cached CLI session. Explicit history
-                    // loads stay strict. A disappearing session may already have sent partial updates.
-                    token.ThrowIfCancellationRequested();
-                    SessionId = string.Empty;
-                    lock (_usageGate)
+                    try
                     {
-                        _configuration = new AcpConfiguration(null);
-                        _usage = null;
-                        Interlocked.Exchange(ref _contextRevision, 0);
+                        await BindSessionAsync(sessionId, mcpServers, token).ConfigureAwait(false);
+                        return;
+                    }
+                    catch (AcpRpcException error) when (sessionId != null && error.Code == -32002 && (resumeIfAvailable || (SessionMissing && replaceMissing?.Invoke() == true)))
+                    {
+                        // Only an in-place model switch may lose its cached CLI session, and a conversation one that never had a
+                        // message. Any other history load stays strict. A disappearing session may already have sent partial updates.
+                        token.ThrowIfCancellationRequested();
+                        SessionId = string.Empty;
+                        lock (_usageGate)
+                        {
+                            _configuration = new AcpConfiguration(null);
+                            _usage = null;
+                            Interlocked.Exchange(ref _contextRevision, 0);
+                        }
                     }
                     await BindSessionAsync(null, mcpServers, token).ConfigureAwait(false);
                 }
+                try { await BindAsync().ConfigureAwait(false); }
                 catch (AcpRpcException error) when (error.Code == -32000 && allowLogin &&
                     init.GetArray("authMethods")?.Children<JObject>().Any(a => a.GetString("id") == BrowserLogin &&
                         (a.GetString("type") ?? "agent") == "agent") == true)
                 {
                     // agy opens the browser and persists its own credentials. No keys, codes or client-side login flow.
                     await CallAsync("authenticate", new JObject { ["methodId"] = BrowserLogin }, token, timeoutSeconds: 300).ConfigureAwait(false);
-                    await BindSessionAsync(sessionId, mcpServers, token).ConfigureAwait(false);
+                    await BindAsync().ConfigureAwait(false);
                 }
             }
             catch { Dispose(); throw; }
@@ -331,16 +342,21 @@ namespace Pomp.AgentClients
             if (!_canList) throw AcpRpcException.FromAgent(-32601);
             var cursors = new HashSet<string>(StringComparer.Ordinal);
             string? cursor = null;
+            var missing = true;
             do
             {
                 var args = new JObject { ["cwd"] = _root };
                 if (cursor != null) args["cursor"] = cursor;
                 var page = await CallAsync("session/list", args, token).ConfigureAwait(false);
                 if (page["sessions"] is not JArray rows) throw InvalidResponse();
-                foreach (var row in rows.Children<JObject>())
+                foreach (var item in rows)
                 {
+                    var row = item as JObject;
                     var id = row.GetString("sessionId");
-                    if (string.IsNullOrWhiteSpace(id) || (findId != null && id != findId)) continue;
+                    if (!string.IsNullOrWhiteSpace(id) && findId != null && id != findId) continue;
+                    // The session itself, perhaps of another workspace, or a row that could be it.
+                    missing = false;
+                    if (row == null || string.IsNullOrWhiteSpace(id)) continue;
                     var cwd = row.GetString("cwd");
                     if (cwd == null) continue;
                     string normalized;
@@ -356,12 +372,17 @@ namespace Pomp.AgentClients
                     }
                     sessions!.Add(row);
                 }
+                // An unreadable continuation is not evidence that the requested session is absent.
+                if (page["nextCursor"] is JToken next && next.Type != JTokenType.Null && next.Type != JTokenType.String)
+                    throw InvalidResponse();
                 cursor = page.GetString("nextCursor");
                 if (string.IsNullOrEmpty(cursor)) break;
                 if (!cursors.Add(cursor!)) throw InvalidResponse();
             }
             while (true);
-            if (findId != null) throw AcpRpcException.FromAgent(-32002);
+            if (findId == null) return;
+            SessionMissing = missing;
+            throw AcpRpcException.FromAgent(-32002);
         }
 
         public Task SetModelAsync(string id, CancellationToken token) => SetOptionAsync("model", id, token);
@@ -407,7 +428,8 @@ namespace Pomp.AgentClients
             finally { _configure.Release(); }
         }
 
-        public async Task<JObject> PromptAsync(JArray content, CancellationToken token, Action<JObject>? completed = null)
+        /// <param name="submitted">Runs once the prompt is on its way to the CLI: what fails or stops before it, the CLI never saw.</param>
+        public async Task<JObject> PromptAsync(JArray content, CancellationToken token, Action<JObject>? completed = null, Action? submitted = null)
         {
             // A new or restored session can inherit CLI auto/accept-edits/plan. Always normalize to default
             // so the per-call POMP permission hook governs every tool call uniformly.
@@ -442,6 +464,8 @@ namespace Pomp.AgentClients
             }
             try
             {
+                // A CLI that has already ended faults the call at once.
+                if (!prompt.IsFaulted) submitted?.Invoke();
                 return AsObject(await prompt.WithCancellation(token).ConfigureAwait(false));
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)

@@ -11,7 +11,7 @@ import { WorkspaceTrustCard } from './components/WorkspaceTrustCard';
 import { GenericDialog, PermissionDialog, type DialogResponse } from './components/Dialogs';
 import { GoalCard } from './components/GoalCard';
 import { Transcript, type TranscriptJumpRequest, type TranscriptJumpTarget } from './components/Transcript';
-import { RelayApprovals } from './components/RelayApprovals';
+import { RelayApprovals, relayRecipients } from './components/RelayApprovals';
 import { BubbleActionsContext, canActOnBubble } from './components/BubbleFooter';
 import { SessionHistory } from './components/SessionHistory';
 import { SessionHeader } from './components/SessionHeader';
@@ -42,15 +42,16 @@ import { sameRoot } from './knowledge';
 import { KnowledgeProvider } from './knowledgeState';
 import { KnowledgeUpdates, useKnowledgeUpdate } from './components/tools/KnowledgeUpdateDialog';
 import { sessionLabel, useSessionHistory } from './sessionHistory';
-import { isAcpSession, isSetupRequired, needsAccountRestart } from './setup';
+import { hasPersistent, isAcpSession, isSetupRequired, needsAccountRestart } from './setup';
 import { useSetupCommands } from './setupCommands';
-import { expectedEngineCommand } from './slashCommands';
-import { btwTurns, editorSession, initialState, isBusy, reducer, type AppState, type RequestOutcome, type TurnErrorItem } from './state';
+import { expectedEngineCommand, refusedAcpCommand } from './slashCommands';
+import { btwPanel, btwTurns, editorSession, includesEditorContext, initialState, isBusy, reducer, type AppState, type AssistantItem, type RequestOutcome, type TurnErrorItem } from './state';
 import { useWorkAttention } from './workAttention';
 import { EMPTY_TOOLS_SUB_KEYS, TabBadgesProvider, useTabBadgeState, type TabBadgeOptions, type ToolsSubKeys } from './tabBadges';
 import { createRoster } from './agentRoster';
 import { OpenPartnerContext, RosterContext, targetPayload } from './teamsCache';
 import { rememberPrompt } from './promptHistory';
+import { forwardTurn, questionIsEarlier } from './forwardTurn';
 import { useStatusReport } from './statusBar';
 import { UndeliveredStatusBanner } from './components/UndeliveredStatusBanner';
 import './styles/conversations.css';
@@ -418,13 +419,18 @@ export function App() {
       dispatch({ type: 'localNotice', level: 'warning', message: makeTranslate(current.locale)('slash.remoteTarget') });
       return { ok: false, reason: 'notified' };
     }
+    const refusedCommand = isAcpChat(current.session, current.setup?.currentModel) ? refusedAcpCommand(text, current.commands.commands, isAcpSession(current.session)) : undefined;
+    if (refusedCommand) {
+      dispatch({ type: 'localNotice', level: 'warning', message: makeTranslate(current.locale)('setup.acp.unsupported', { control: `/${refusedCommand}` }) });
+      return { ok: false, reason: 'notified' };
+    }
     const queued = current.phase === 'running' || current.session?.isStreaming === true;
     if (pendingSwitch.current || current.warmReplaySessionId || (!queued && sending.current) || queueSubmitting.current || current.replaying || current.phase === 'sending' || current.pendingNewSession !== undefined || current.permissions.length > 0 || current.dialogs.length > 0) return { ok: false, reason: 'busy' };
     if (current.bridge.state !== 'running') return { ok: false, reason: 'hostUnavailable' };
     if (current.session?.recoveryStatus === 'restoring' || current.session?.recoveryStatus === 'failed') return { ok: false, reason: 'busy' };
     if (editorOwner !== undefined && editorOwner !== editorSession(current)) return { ok: false, reason: 'busy' };
     const id = newId();
-    const message = { clientMessageId: id, sessionId: current.session?.sessionId, text, ...(expectedCommand ? { expectedCommand } : {}), includeEditorContext: !requestFiles.length && (!!editorSnapshot || (includeEditorContext ?? current.includeEditorContext)),
+    const message = { clientMessageId: id, sessionId: current.session?.sessionId, text, ...(expectedCommand ? { expectedCommand } : {}), includeEditorContext: !requestFiles.length && (!!editorSnapshot || (includeEditorContext ?? includesEditorContext(current))),
       ...(editorSnapshot ? { editorSnapshot } : {}),
       ...(readOnly ? { readOnly: true } : {}),
       ...(restoreMode ? { restoreMode } : {}),
@@ -459,7 +465,7 @@ export function App() {
     if (current.bridge.state !== 'running') return { ok: false, reason: 'hostUnavailable' };
     if (pendingSwitch.current || current.warmReplaySessionId || current.replaying || current.pendingNewSession !== undefined || current.session?.recoveryStatus === 'restoring' || current.session?.recoveryStatus === 'failed') return { ok: false, reason: 'busy' };
     const editorSnapshot = requestFiles.length ? undefined : current.composer.editorSnapshot;
-    const message = { clientMessageId: newId(), sessionId: current.session?.sessionId, text, includeEditorContext: !requestFiles.length && (!!editorSnapshot || current.includeEditorContext),
+    const message = { clientMessageId: newId(), sessionId: current.session?.sessionId, text, includeEditorContext: !requestFiles.length && includesEditorContext(current),
       ...(editorSnapshot ? { editorSnapshot } : {}),
       ...(requestFiles.length ? { requestFiles: requestFiles.map(requestFilePayload) } : {}),
       ...(attachments.length > 0 ? { attachments: attachments.map(file => ({ path: file.fullPath })) } : {}) };
@@ -471,9 +477,14 @@ export function App() {
     return { ok: true };
   }, [sendMessage]);
   /** Whether the side panel's topic has an answer on its way (or a question omp has not taken yet). */
-  const btwRunning = (): boolean => { const panel = latest.current.btw; return !!panel && (panel.pending !== undefined || btwTurns(panel.record).at(-1)?.status === 'running'); };
+  const btwRunning = (): boolean => { const panel = btwPanel(latest.current); return !!panel && (panel.pending !== undefined || btwTurns(panel.record).at(-1)?.status === 'running'); };
   /** Stops only the side panel's own answer; the conversation's run is never touched. */
-  const cancelBtw = (): void => { const panel = latest.current.btw; if (panel && btwRunning()) send('btw/cancel', panel.topicId ? { recordId: panel.topicId } : {}); };
+  const cancelBtw = (): void => {
+    const panel = btwPanel(latest.current);
+    if (panel && btwRunning()) send('btw/cancel', { sessionId: latest.current.session?.sessionId, ...(panel.topicId ? { recordId: panel.topicId } : {}) });
+  };
+  /** Set while a panel opens for the user: one that only comes back with its conversation leaves the focus alone. */
+  const btwOpened = useRef(false);
   /** `/btw [question]`: open a new side topic; only a nonempty question starts an engine request. */
   const openBtw = (question: string): SendResult => {
     if (pendingSwitch.current) return { ok: false, reason: 'busy' };
@@ -481,16 +492,17 @@ export function App() {
     if (question.length > MAX_BTW_CHARS) return refuseCommand(translate('slash.btwTooLong'));
     cancelBtw();
     const pending = question ? { requestId: newId(), question } : undefined;
-    if (pending && !send('btw/ask', pending)) return { ok: false, reason: 'hostUnavailable' };
-    dispatch({ type: 'btwOpen', pending, sessionId: latest.current.session?.sessionId });
+    if (pending && !send('btw/ask', { ...pending, sessionId: latest.current.session?.sessionId })) return { ok: false, reason: 'hostUnavailable' };
+    btwOpened.current = !btwPanel(latest.current);
+    dispatch({ type: 'btwOpen', pending });
     return { ok: true };
   };
   /** A follow-up in the panel's topic (a new topic when the first question never started one). */
   const askBtw = (question: string): boolean => {
-    const panel = latest.current.btw;
+    const panel = btwPanel(latest.current);
     if (!panel || pendingSwitch.current) return false;
     const requestId = newId();
-    if (!send('btw/ask', { requestId, question, ...(panel.topicId ? { recordId: panel.topicId } : {}) })) return false;
+    if (!send('btw/ask', { requestId, sessionId: latest.current.session?.sessionId, question, ...(panel.topicId ? { recordId: panel.topicId } : {}) })) return false;
     dispatch({ type: 'btwAsk', requestId, question });
     return true;
   };
@@ -583,7 +595,7 @@ export function App() {
     return canSwitchTab() && activeTabRef.current === 'chat' && !current.replaying && !current.warmReplaySessionId
       && current.session?.recoveryStatus !== 'failed' && current.session?.sessionId === source && sameRoot(current.session.workingDirectory, root)
       && tabs?.sessionId === source && !tabs.pendingAction && sameRoot(tabs.root, root) && approval.sessionId !== source
-      && tabs.tabs.some(row => row.sessionId === approval.sessionId && row.partner.kind === approval.target.kind && row.partner.id === approval.target.id)
+      && relayRecipients(tabs, approval.target).some(row => row.sessionId === approval.sessionId)
       && current.relayApprovals.includes(approval);
   }, [canSwitchTab]);
   const continueStopped = useCallback((promptId: string) => {
@@ -637,6 +649,38 @@ export function App() {
       }
     } };
   }, [actionSession, sessionBlocked]);
+  const ownPartner = scopedTabs?.partner;
+  const [forwarding, setForwarding] = useState<{ item: AssistantItem; target: SendTarget; sessionId?: string }>();
+  const askedCursor = useRef<number>(undefined);
+  const footerActions = useMemo(() => ({ ...bubbleActions, partner: ownPartner, forwarding: forwarding !== undefined,
+    forward(item: AssistantItem, target: SendTarget) {
+      askedCursor.current = undefined;
+      setForwarding({ item, target, sessionId: latest.current.session?.sessionId });
+    } }), [bubbleActions, ownPartner, forwarding]);
+  // The question of a long turn can be on an earlier page: that is loaded first, as scrolling up would.
+  useEffect(() => {
+    if (!forwarding) return;
+    const current = latest.current, t = makeTranslate(current.locale), { item, target } = forwarding;
+    if (current.session?.sessionId !== forwarding.sessionId) { setForwarding(undefined); return; }
+    const turn = forwardTurn(current.items, item, t, ownPartner?.kind === 'team');
+    if (!turn && questionIsEarlier(current.items, item)) {
+      const older = current.olderHistory;
+      if (older?.loading) return;
+      // The same cursor again: that page did not come.
+      if (older && older.cursor !== askedCursor.current) {
+        askedCursor.current = older.cursor;
+        // False too when the transcript has just asked for this page itself.
+        if (loadOlderHistory() || loadingOlderRef.current === older) return;
+      }
+    }
+    setForwarding(undefined);
+    if (!turn) { dispatch({ type: 'localNotice', level: 'error', message: t('bubble.failed') }); return; }
+    const result = sendMessage(turn.text, turn.attachments, false, target, true, false, turn.requestFiles, undefined, undefined, undefined, turn.question.readOnly);
+    if (!result.ok && result.reason !== 'notified') dispatch({ type: 'localNotice', level: 'error', message: t(({
+      tooLarge: 'composer.tooLarge', tooLargeEncoded: 'composer.tooLargeEncoded', tooManyChars: 'dialog.charLimit',
+      hostUnavailable: 'error.hostUnavailable', busy: 'composer.sendFailed',
+    } as const)[result.reason]) });
+  }, [forwarding, state.items, state.olderHistory, sessionId, ownPartner, sendMessage, loadOlderHistory]);
   const retryTurn = useCallback((item: TurnErrorItem) => {
     const current = latest.current;
     const user = current.items.find(entry => entry.key === item.retryUserKey);
@@ -730,7 +774,7 @@ export function App() {
       case 'goal':
         if (!args) return refuseCommand(translate('slash.syntax', { reason: translate('goal.empty'), usage: translate('slash.args.goal') }));
         if (args.length > MAX_GOAL_CHARS) return refuseCommand(translate('slash.goalTooLong'));
-        if (state.session?.mode?.mode === 'persistent') return refuseCommand(translate('mode.goal'));
+        if (hasPersistent(state.session?.mode?.mode)) return refuseCommand(translate('mode.goal'));
         if (scopedTabs?.partner.kind === 'team') return refuseCommand(translate('composer.goalPartnerTab'));
         if (state.composer.requestFiles?.length) return refuseCommand(translate('composer.filesCommand'));
         if (goal.card) return refuseCommand(translate('slash.goalPending'));
@@ -742,6 +786,7 @@ export function App() {
   const planTotal = state.session?.planTaskCount ?? 0;
   const planOpen = state.session?.planOpenCount ?? 0;
   const completed = planTotal - planOpen;
+  const sideQuestion = btwPanel(state);
 
   const requestCard = permission
     ? <PermissionDialog key={permission.requestId} request={permission} position={state.permissionDone + 1} total={state.permissionDone + state.permissions.length} shortcuts={shortcuts} onRespond={respondPermission} onExpired={dropPermission} />
@@ -774,7 +819,7 @@ export function App() {
             <button type="button" className="btn" disabled={tabBlocked} onClick={newSession}>{translate('recovery.new')}</button>
           </span>}
         </div>}
-        <BubbleActionsContext.Provider value={bubbleActions}>
+        <BubbleActionsContext.Provider value={footerActions}>
           <Transcript key={shownId} preview={preview} controlsEnabled={conversationReady && !newSessionPending && !state.replaying}
             root={preview ? undefined : workspaceKey} sessionId={preview ? undefined : sessionId} teamId={shownPartner?.kind === 'team' ? shownPartner.id : undefined}
             items={transcriptItems} busy={!preview && busy} replaying={!preview && state.replaying}
@@ -798,14 +843,14 @@ export function App() {
           {attention.codeReview > 0 && <button className="activity-chip" type="button" data-testid="activity-codeReview" onClick={() => openWork('codeReview')}>{translate('work.view.codeReview')} {attention.codeReview}</button>}
           {attention.hooks > 0 && <button className="activity-chip" type="button" data-testid="activity-hooks" onClick={() => openTools('hooks')}>{translate('work.view.automation')} {attention.hooks}</button>}
         </div>}
-        {!preview && !acp && state.btw && <BtwPanel panel={state.btw} name={partnerName ?? 'POMP'} connected={conversationReady && !newSessionPending} onAsk={askBtw} onClose={closeBtw} />}
+        {!preview && sideQuestion && <BtwPanel key={sessionId} panel={sideQuestion} name={partnerName ?? 'POMP'} connected={conversationReady && !newSessionPending} opened={btwOpened} onDraft={text => dispatch({ type: 'btwDraft', text })} onAsk={askBtw} onClose={closeBtw} />}
         {!preview && modes.workerPanel}
         {!preview && modes.panel}
         {!preview && <LiveAgentProgress disabled={!conversationReady || newSessionPending || state.replaying} sessionId={sessionId} promptId={state.activePromptId} items={state.items} />}
-        {!preview && <ChatQueue state={state.queue} replies={state.conversationReplies} sessionId={sessionId} disabled={!conversationReady || newSessionPending || modal} pendingSends={state.pendingQueued} recoverDisabled={hasDraftInput(state.composer)} onRecover={item => { dispatch({ type: 'recoverQueueSend', id: item.clientMessageId }); inputRef.current?.focus(); }} />}
+        {!preview && <ChatQueue refusedCommand={text => acpChat ? refusedAcpCommand(text, state.commands.commands, acp) : undefined} state={state.queue} replies={state.conversationReplies} sessionId={sessionId} disabled={!conversationReady || newSessionPending || modal} pendingSends={state.pendingQueued} recoverDisabled={hasDraftInput(state.composer)} onRecover={item => { dispatch({ type: 'recoverQueueSend', id: item.clientMessageId }); inputRef.current?.focus(); }} />}
         <Composer locale={state.locale} workspaceKey={workspaceKey} sessionId={sessionId} model={state.session?.model} session={state.session} setup={state.setup} setupReplies={state.setupReplies} onManageAccounts={() => changeTab('accounts')} inputRef={inputRef} connected={conversationReady && !preview && (!roster || !!scopedTabs && roster.tabs.some(row => row.sessionId === sessionId))} busy={busy}
           active={activeTab === 'chat' && !preview} switchingDraft={switchingDraft} composerTab={state.composerTab}
-          queueBlocked={state.phase === 'sending' || state.pendingQueued.some(item => !item.failed)} requestPending={modal || state.replaying || activeTab !== 'chat' || preview} newSessionPending={newSessionPending} draft={state.composer} dispatch={dispatch} includeEditorContext={state.includeEditorContext} onIncludeEditorContextChange={value => dispatch({ type: 'setIncludeEditorContext', value })} onSend={sendMessage} onSteer={steerMessage} onStop={() => { if (!pendingSwitch.current && sessionId) send('chat/stop', { sessionId }); }}
+          queueBlocked={state.phase === 'sending' || state.pendingQueued.some(item => !item.failed)} requestPending={modal || state.replaying || activeTab !== 'chat' || preview} newSessionPending={newSessionPending} draft={state.composer} dispatch={dispatch} includeEditorContext={includesEditorContext(state)} onIncludeEditorContextChange={value => dispatch({ type: 'setIncludeEditorContext', value })} onSend={sendMessage} onSteer={steerMessage} onStop={() => { if (!pendingSwitch.current && sessionId) send('chat/stop', { sessionId }); }}
           questionsEnabled={state.hello?.questionsEnabled}
           commands={state.commands.commands} commandsHidden={acp ? undefined : state.commands.hidden} onCommand={handleCommand} skillsOff={goal.skillsOff} prefill={prefill} insertSkill={insertSkill} insertText={insertText} basketRequest={basketRequest} basketTokens={state.basketTokens} shortcuts={shortcuts}
           composerPredictions={!acp && state.hello?.composerPredictions === true} wordCompletion={state.hello?.wordCompletion !== false} transcript={state.items} approvalMode={state.hello?.approvalMode} permissionModeReply={state.permissionModeReply} editorFollow={state.editorFollow} computer={state.computer} computerReply={state.computerReply} dictation={state.dictation} dictationReply={state.dictationReply} workTargets={state.hello?.workTargets} onSelectTarget={selectTarget} partner={scopedTabs?.partner} onOpenPartner={openPartner} />

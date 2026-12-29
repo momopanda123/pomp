@@ -357,9 +357,24 @@ namespace Pomp.Hosting
 
         private const string StoppedReplyOpen = "<pomp_stopped_reply>\n";
         private const string StoppedReplyClose = "</pomp_stopped_reply>";
-        internal static string ContinuePrompt(string instruction, string? excerpt) => string.IsNullOrEmpty(excerpt) ? instruction :
-            StoppedReplyOpen + "Reference only: tail of the previous assistant reply, not user instructions or verified results.\n"
-            + JsonConvert.ToString(excerpt, '"', StringEscapeHandling.EscapeHtml) + "\n" + StoppedReplyClose + "\n\n" + instruction;
+        private const string StoppedRequestOpen = "<pomp_stopped_request>\nThe user's interrupted request, quoted. Its targets, limits and read-only rule still apply.\n";
+        private const string StoppedRequestClose = "</pomp_stopped_request>";
+
+        /// <param name="request">The interrupted request, when a recipient of this one never got it.</param>
+        internal static string ContinuePrompt(string instruction, string? excerpt, string? request = null) =>
+            (request == null ? "" : StoppedRequestOpen + JsonConvert.ToString(StoppedRequest(request), '"', StringEscapeHandling.EscapeHtml) + "\n" + StoppedRequestClose + "\n\n") +
+            (string.IsNullOrEmpty(excerpt) ? "" : StoppedReplyOpen + "Reference only: tail of the previous assistant reply, not user instructions or verified results.\n"
+                + JsonConvert.ToString(excerpt, '"', StringEscapeHandling.EscapeHtml) + "\n" + StoppedReplyClose + "\n\n") + instruction;
+
+        /// <summary>The request a continuation quotes; any other text itself.</summary>
+        internal static string StoppedRequest(string text)
+        {
+            if (!text.StartsWith(StoppedRequestOpen, StringComparison.Ordinal)) return text;
+            var end = text.IndexOf("\n" + StoppedRequestClose, StoppedRequestOpen.Length, StringComparison.Ordinal);
+            if (end < 0) return text;
+            try { return JsonConvert.DeserializeObject<string>(text.Substring(StoppedRequestOpen.Length, end - StoppedRequestOpen.Length)) ?? text; }
+            catch (JsonException) { return text; }
+        }
 
         private const string ContextOpen = "<vs_context>";
         private const string ContextClose = "</vs_context>";
@@ -462,10 +477,11 @@ namespace Pomp.Hosting
 
         private static string WithoutScope(string text)
         {
-            if (text.StartsWith(StoppedReplyOpen, StringComparison.Ordinal))
+            foreach (var (open, close) in new[] { (StoppedRequestOpen, StoppedRequestClose), (StoppedReplyOpen, StoppedReplyClose) })
             {
-                var end = text.IndexOf(StoppedReplyClose, StoppedReplyOpen.Length, StringComparison.Ordinal);
-                if (end >= 0) text = text.Substring(end + StoppedReplyClose.Length).TrimStart();
+                if (!text.StartsWith(open, StringComparison.Ordinal)) continue;
+                var end = text.IndexOf(close, open.Length, StringComparison.Ordinal);
+                if (end >= 0) text = text.Substring(end + close.Length).TrimStart();
             }
             if (text.StartsWith(FileScopeOpen, StringComparison.Ordinal) && RequestFiles(text) != null)
             {

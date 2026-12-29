@@ -56,7 +56,7 @@ namespace Pomp.Hosting
             generation == _chatStopGeneration && (_turns.Count > 0 || _info.IsStreaming) && ChatBridgeState == BridgeState.Running && !_sessionSwitchUncertain;
 
         /// <summary>chat/steer: to the running agent; otherwise use ordinary send/queue handling.</summary>
-        private async Task HandleChatSteerAsync(ChatSendPayload send, long generation)
+        private async Task HandleChatSteerAsync(ChatSendPayload send, long generation, Recipient recipient)
         {
             send.Text = SteerText(send.Text);
             if (HasWorkInput(send))
@@ -77,7 +77,7 @@ namespace Pomp.Hosting
             }
             if (CanSteer(send))
             {
-                var outcome = await SteerAsync(send, generation).ConfigureAwait(false);
+                var outcome = await SteerAsync(send, generation, recipient).ConfigureAwait(false);
                 if (outcome == SteerOutcome.Sent) return;
                 if (outcome == SteerOutcome.Failed)
                 {
@@ -86,11 +86,11 @@ namespace Pomp.Hosting
                     return;
                 }
             }
-            await HandleChatSendAsync(send, generation).ConfigureAwait(false);
+            await HandleChatSendAsync(send, generation, recipient).ConfigureAwait(false);
         }
 
         /// <summary>Queue's send-now action: steer the selected item into the running agent.</summary>
-        private async Task SteerQueuedAsync(string requestId, string? id)
+        private async Task SteerQueuedAsync(string requestId, string? id, Recipient recipient)
         {
             QueuedChat item;
             ChatSendPayload send;
@@ -111,30 +111,55 @@ namespace Pomp.Hosting
                 }
                 await ValidateScopedSendAsync(send, _disposeCts.Token, capture: false, steering: true).ConfigureAwait(false);
                 lock (_stateLock)
+                {
+                    if (LostRecipientLocked(recipient) is string gone) throw new InvalidOperationException(gone);
                     if (session != _info.SessionId || generation != _chatStopGeneration || !_chatQueue.Remove(item)) throw StaleBubble();
+                    // "Send now" is the user's latest word on who gets it.
+                    item.Recipient = recipient.Settled;
+                }
             }
             catch (Exception ex) { Reply(UiMessageTypes.ChatQueueReply, requestId, ex.Message); return; }
 
             PublishChatQueue();
             Reply(UiMessageTypes.ChatQueueReply, requestId, null);
             send.ClientMessageId = (send.ClientMessageId?.StartsWith(HookMessagePrefix, StringComparison.Ordinal) == true ? HookMessagePrefix : "queue-") + Guid.NewGuid().ToString("N");
-            switch (await SteerAsync(send, generation).ConfigureAwait(false))
+            switch (await SteerAsync(send, generation, recipient).ConfigureAwait(false))
             {
                 case SteerOutcome.NotRunning:
-                    // Nothing to steer. While background work still holds the engine the item waits again, first in line.
-                    await HandleChatSendAsync(send, generation, expectedSession: session, bypassQueue: true, capturedPartner: item.Partner, queueFirstWhenBusy: true).ConfigureAwait(false);
+                    // Nothing to steer: it goes out as a queued message does, from the front of the queue. So it stays there
+                    // while background work holds the engine, and a refusal leaves it there with the reason.
+                    item.Send = send;
+                    if (!ReturnToQueue(item, session, resume: generation)) break;
+                    await HandleChatSendAsync(send, generation, item.Recipient, expectedSession: session, bypassQueue: true,
+                        capturedPartner: item.Partner, queuedItemId: item.Id, relay: item.Relay, sendNow: true).ConfigureAwait(false);
+                    PublishChatQueue();
+                    ScheduleQueueDispatch();
                     break;
                 case SteerOutcome.Failed:
-                    // Not delivered: the item goes back to the front of the queue (unless the conversation changed meanwhile).
-                    lock (_stateLock)
-                    {
-                        if (_chatQueue.Count == 0) _queueSession = session;
-                        if (_queueSession == session) _chatQueue.Insert(0, item);
-                    }
-
-                    PublishChatQueue();
+                    ReturnToQueue(item, session, resume: null);
+                    string? lost;
+                    lock (_stateLock) lost = LostRecipientLocked(item.Recipient);
+                    if (lost != null) PauseChatQueue(lost);
                     break;
             }
+        }
+
+        /// <summary>Not delivered: the item goes back to the front of the queue, unless the conversation changed meanwhile.</summary>
+        /// <param name="resume">The stop count at which an otherwise empty queue may run again, as for a newly queued message.</param>
+        private bool ReturnToQueue(QueuedChat item, string? session, long? resume)
+        {
+            lock (_stateLock)
+            {
+                if (_chatQueue.Count == 0)
+                {
+                    _queueSession = session;
+                    if (resume == _chatStopGeneration) { _queuePaused = false; _queueReason = null; }
+                }
+                if (_queueSession != session) return false;
+                _chatQueue.Insert(0, item);
+            }
+            PublishChatQueue();
+            return true;
         }
 
         private async Task<EditorContextResult?> DeliveryEditorContextAsync(ChatSendPayload send, CancellationToken token)
@@ -281,7 +306,7 @@ namespace Pomp.Hosting
         /// checked under the state lock right before the command; when it ended before omp took the message, the message is taken back
         /// from omp's steering queue (so it cannot wait there for an unrelated later run) and the caller sends it normally.
         /// </summary>
-        private async Task<SteerOutcome> SteerAsync(ChatSendPayload send, long generation)
+        private async Task<SteerOutcome> SteerAsync(ChatSendPayload send, long generation, Recipient recipient)
         {
             var text = send.Text ?? string.Empty;
             var attachments = (send.Attachments ?? new List<ChatAttachment>()).Where(a => !string.IsNullOrWhiteSpace(a?.Path)).Select(a => a.Path).ToList();
@@ -293,6 +318,7 @@ namespace Pomp.Hosting
                 // Team rounds consume a fixed assignment, not the main agent's steering
                 // inbox. Keep the message in the normal team route with its own scope and
                 // permissions. A request entering/leaving a read-only turn needs that too.
+                if (LostRecipientLocked(recipient) != null) return SteerOutcome.Failed;
                 if (!IsSteerableLocked(generation) || (_partner.Kind == "team" && send.Main != true) ||
                     _turns.Values.Any(turn => turn.Team != null || turn.ReadOnly)) return SteerOutcome.NotRunning;
                 epoch = _epoch.Token;
@@ -318,9 +344,12 @@ namespace Pomp.Hosting
                 string? session;
                 lock (_stateLock)
                 {
+                    if (LostRecipientLocked(recipient) != null) return SteerOutcome.Failed;
                     if (!IsSteerableLocked(generation) || !ReferenceEquals(connection, _epochConnection)) return SteerOutcome.NotRunning;
                     owner = _turns.Count == 1 ? _turns.Values.First() : null;
                     if (owner?.ReadOnly == true || owner?.Team != null) return SteerOutcome.NotRunning;
+                    // A steer only reaches a run of its own recipient (never omp's extension run while Antigravity is selected, or vice versa).
+                    if (recipient.Antigravity != (owner?.Acp == true)) return SteerOutcome.NotRunning;
                     session = _info.SessionId;
                     if (owner != null) (owner.SubmittedSteers ??= new Dictionary<string, string>(StringComparer.Ordinal))[steerId] = message;
                 }

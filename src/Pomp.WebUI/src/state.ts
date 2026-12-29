@@ -9,7 +9,7 @@ import { sameRoot } from './knowledge';
 import { dialogTitle, permissionTitle } from './requestTitle';
 import { questionToolWaiting } from './questionExchange';
 import type { AgentHistoryState, CommandReply, QueueState, TabsState } from './conversationProtocol';
-import { normalizeSetup, recordReply, type SetupReply, type SetupState } from './setup';
+import { hasUltra, normalizeSetup, recordReply, type SetupReply, type SetupState } from './setup';
 import type {
   AdvisorNote,
   BtwRecord,
@@ -66,6 +66,8 @@ export interface UserItem {
   requestFiles?: DraftRequestFile[];
   readOnly?: boolean;
   editorSnapshot?: string;
+  /** Sent from a draft that stays without editor context (see ComposerState). */
+  noEditorContext?: boolean;
   hasEditorContext?: boolean;
   /** Editor snapshot the host prepended to the composed prompt. */
   editorContext?: TurnStartedPayload['editorContext'];
@@ -214,15 +216,19 @@ export type TranscriptItem =
 // ---- State -----------------------------------------------------------------------------------
 
 /**
- * The side-question panel (`/btw`): one topic of the current conversation, outside the transcript. `topicId` is the id of the topic's
- * first record once omp started it; `pending` is the question this page sent that omp has not answered yet.
+ * The side-question panel (`/btw`): one topic of its conversation, outside the transcript. `topicId` is the id of the topic's
+ * first record once omp started it; `pending` is the question this page sent that omp has not answered yet; `draft` is the next one's input.
  */
 export interface BtwPanel {
-  sessionId?: string;
   topicId?: string;
   record?: BtwRecord;
-  pending?: { requestId: string; question: string };
+  /**
+   * `after`: the turns the topic had when the question was sent; only a later one can be its own. `seen`: until a new topic's
+   * reply, the records that may be it, by id: the same words can start more than one topic, and the reply to `requestId` tells which.
+   */
+  pending?: { requestId: string; question: string; after?: number; seen?: Record<string, BtwRecord> };
   error?: string;
+  draft?: string;
 }
 
 export type UltraWorkerEntryItem =
@@ -367,8 +373,8 @@ export interface AppState {
   queue: QueueState;
   agentHistory: AgentHistoryState;
   conversationReplies: CommandReply[];
-  /** The open side-question panel; null when closed. */
-  btw: BtwPanel | null;
+  /** The open side-question panels by conversation (page memory only): each shows with its own conversation until it is closed. */
+  btwPanels: ReadonlyMap<string, BtwPanel>;
   /** Worker tasks of the latest Ultra turn in start order, bounded. */
   ultraWorkerRuns: UltraWorkerRun[];
 }
@@ -420,7 +426,7 @@ export const initialState: AppState = {
   queue: { items: [], paused: false },
   agentHistory: { entries: [], truncated: false },
   conversationReplies: [],
-  btw: null,
+  btwPanels: new Map(),
   ultraWorkerRuns: [],
 };
 
@@ -474,10 +480,10 @@ export type Action =
   | { type: 'selectTarget'; target?: SendTarget }
   | { type: 'setIncludeEditorContext'; value: boolean }
   /** `/btw`: open a side topic, optionally with an already submitted first question. */
-  | { type: 'btwOpen'; pending?: BtwPanel['pending']; sessionId?: string }
+  | { type: 'btwOpen'; pending?: BtwPanel['pending'] }
   /** A follow-up question in the panel's topic. */
   | { type: 'btwAsk'; requestId: string; question: string }
-  | { type: 'btwFailed'; requestId: string; message: string }
+  | { type: 'btwDraft'; text: string }
   | { type: 'btwClose' };
 
 const BTW_STATUSES: readonly BtwStatus[] = ['running', 'complete', 'cancelled', 'error', 'interrupted'];
@@ -502,6 +508,36 @@ export function btwTurns(record: BtwRecord | undefined): BtwTurn[] {
   if (!record) return [];
   const { id: _id, leafId: _leafId, followUps, ...first } = record;
   return [first, ...(followUps ?? [])];
+}
+
+/** The record with the delta in its running turn, or undefined when that turn has ended. */
+function appendBtwAnswer(record: BtwRecord, delta: string): BtwRecord | undefined {
+  const followUps = record.followUps ?? [];
+  const last = followUps.at(-1);
+  if ((last ?? record).status !== 'running') return undefined;
+  return last
+    ? { ...record, followUps: [...followUps.slice(0, -1), { ...last, answer: last.answer + delta }] }
+    : { ...record, answer: record.answer + delta };
+}
+
+/** The side-question panel of the conversation on screen. */
+export const btwPanel = (state: AppState): BtwPanel | undefined => state.btwPanels.get(state.session?.sessionId ?? '');
+
+/** Panels kept beyond those of open and background conversations: the least recently used of the others go first. */
+const MAX_BTW_PANELS = 20;
+
+function withBtw(state: AppState, panel: BtwPanel | undefined, id = state.session?.sessionId ?? ''): AppState {
+  const btwPanels = new Map(state.btwPanels);
+  btwPanels.delete(id);
+  if (panel) btwPanels.set(id, panel);
+  if (btwPanels.size > MAX_BTW_PANELS) {
+    const live = new Set([id, ...[...state.tabs?.tabs ?? [], ...state.tabs?.backgroundSessions ?? []].map(row => row.sessionId)]);
+    for (const key of btwPanels.keys()) {
+      if (btwPanels.size <= MAX_BTW_PANELS) break;
+      if (!live.has(key)) btwPanels.delete(key);
+    }
+  }
+  return { ...state, btwPanels };
 }
 
 /** The engine that was answering is gone: no reply or final record follows, so the panel must not wait for one. */
@@ -677,10 +713,14 @@ function withItem(state: AppState, build: (key: string) => TranscriptItem, items
   return { ...state, items: [...items, build(`n:${state.seq}`)], seq: state.seq + 1 };
 }
 
-function recoverInput(draft: ComposerState, item: Pick<UserItem, 'text' | 'attachments' | 'basket' | 'requestFiles' | 'target' | 'editorSnapshot' | 'readOnly'>): ComposerState {
+function recoverInput(draft: ComposerState, item: Pick<UserItem, 'text' | 'attachments' | 'basket' | 'requestFiles' | 'target' | 'editorSnapshot' | 'noEditorContext' | 'readOnly'>): ComposerState {
   return applyReferenceEdit({ ...draft, attachments: item.basket ?? item.attachments ?? [], requestFiles: item.requestFiles,
-    selectedTarget: item.target, editorSnapshot: item.editorSnapshot, readOnly: item.readOnly }, restoreReferenceDraft(item.text));
+    selectedTarget: item.target, editorSnapshot: item.editorSnapshot, noEditorContext: item.noEditorContext || !!item.requestFiles?.length || undefined, readOnly: item.readOnly }, restoreReferenceDraft(item.text));
 }
+
+/** Whether the next message takes the editor along: a captured one always, else the switch. */
+export const includesEditorContext = ({ composer, includeEditorContext }: AppState): boolean =>
+  !!composer.editorSnapshot || includeEditorContext && !composer.noEditorContext;
 
 function settleSend(state: AppState, id?: string): AppState {
   if (!id || !state.admissions.has(id)) return state;
@@ -708,9 +748,7 @@ function recoverSend(state: AppState, item: UserItem, failure?: UiErrorInfo): Ap
     return { ...state, pendingQueued };
   }
   const composer = recoverInput(state.composer, item);
-  return { ...state, pendingQueued, composer,
-    ...(composer.editorSnapshot ? { includeEditorContext: true, contextChosen: true }
-      : composer.requestFiles?.length ? { includeEditorContext: false, contextChosen: true } : {}) };
+  return { ...state, pendingQueued, composer };
 }
 
 function rejectSend(state: AppState, item: UserItem, failure: UiErrorInfo): AppState {
@@ -742,9 +780,7 @@ function draftFor(state: AppState, key: string): AppState {
   const pendingQueued = saved?.failedSends ?? [];
   const composer = saved?.failedSends ? { ...saved, failedSends: undefined } : saved ?? emptyComposer;
   delete drafts[key];
-  return { ...state, composer, composerTab: key, drafts, pendingSends: [], pendingQueued, dictation: null, dictationReply: null,
-    ...(composer.editorSnapshot ? { includeEditorContext: true, contextChosen: true }
-      : composer.requestFiles?.length ? { includeEditorContext: false, contextChosen: true } : {}) };
+  return { ...state, composer, composerTab: key, drafts, pendingSends: [], pendingQueued, dictation: null, dictationReply: null };
 }
 
 /** Save by confirmed workspace/session (not partner or tab position). Reuse the reducer's immutable item array. */
@@ -1017,8 +1053,7 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
         ? recoverInput(state.composer, { text: rewindText, requestFiles: rewindRequestFiles?.map(requestFileFromPayload),
           readOnly: rewindReadOnly || undefined, attachments: rewindAttachments?.map(file => fileFromAttachment(file.path)) })
         : state.composer;
-      const next = { ...state, pendingMessageAction: undefined, composer,
-        ...(composer !== state.composer && composer.requestFiles?.length ? { includeEditorContext: false, contextChosen: true } : {}) };
+      const next = { ...state, pendingMessageAction: undefined, composer };
       return ok ? next : withItem(next, key => ({ kind: 'notice', key, level: 'error', message: error || makeTranslate(state.locale)('bubble.failed') }));
     }
     case 'chat/queueState': return { ...state, queue: msg.payload };
@@ -1121,6 +1156,9 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
       // Any other state means the omp session is gone: drop in-flight work and unanswerable questions. `activePromptId` stays
       // so the host's turn end for the interrupted turn (it may follow this state) is still recognised as that turn's end.
       // A pending new-session request is given up too: nobody is left to answer it (late correlated results are ignored).
+      // A tab that comes back reports its engine before its session/info: the conversation just left keeps its side question.
+      const panel = state.warmReplaySessionId && state.warmReplaySessionId !== state.session?.sessionId ? undefined : btwPanel(state);
+      if (panel) state = withBtw(state, interruptBtw(panel, makeTranslate(state.locale)('error.hostUnavailable')));
       return {
         ...state,
         bridge,
@@ -1139,7 +1177,6 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
         newConversationRequest: undefined,
         dictation: state.dictation ? { ...state.dictation, state: 'idle' } : null,
         dictationReply: null,
-        btw: state.btw && interruptBtw(state.btw, makeTranslate(state.locale)('error.hostUnavailable')),
         session: state.session ? { ...state.session, isStreaming: false } : state.session,
         ultraWorkerRuns: state.ultraWorkerRuns.map(run => run.status === 'running' ? endUltraRun(run, 'cancelled', at) : run),
         // A direct send still waiting for its turn: the bubble says so, and the host's correlated rejection can still restore it.
@@ -1176,21 +1213,23 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
         trustRequired: undefined,
         queue: { items: [], paused: false }, agentHistory: { entries: [], truncated: false }, conversationReplies: [],
         pendingMessageAction: undefined,
-        pendingNewSession: undefined, switchingFrom: undefined, newConversationRequest: undefined, tabActivation: undefined, editorPrefills: [], btw: null, basketTokens: null };
+        pendingNewSession: undefined, switchingFrom: undefined, newConversationRequest: undefined, tabActivation: undefined, editorPrefills: [], btwPanels: new Map(), basketTokens: null };
       const restarted = before !== undefined && session.sessionId !== undefined && before !== session.sessionId;
       // The page left `before`, still open elsewhere, for another conversation. A request given up at a disconnection has no result that
       // clears what belongs to `before`; an engine that restarts in place leaves no such tab.
       if (restarted && leftOpen(state.tabs, before, session)) state = clearedForNewSession(state, false);
       // isStreaming is read through isBusy(); it is never latched into `phase`.
-      // A side question belongs to its conversation: omp cancels it on a session change, so the panel closes.
       let next: AppState = { ...state, session,
         relayApprovals: before === session.sessionId ? state.relayApprovals : [],
         firstQuestionTitle: before === session.sessionId ? state.firstQuestionTitle : undefined,
         olderHistory: before === session.sessionId ? state.olderHistory : null,
-        sendError: restarted ? undefined : state.sendError, btw: restarted ? null : state.btw,
-        ultraWorkerRuns: state.ultraWorkerRuns.length && (workspaceChanged || restarted || session.mode?.mode !== 'ultra') ? [] : state.ultraWorkerRuns,
+        sendError: restarted ? undefined : state.sendError,
+        ultraWorkerRuns: state.ultraWorkerRuns.length && (workspaceChanged || restarted || !hasUltra(session.mode?.mode)) ? [] : state.ultraWorkerRuns,
         dictation: restarted ? null : state.dictation, dictationReply: restarted ? null : state.dictationReply };
       if ((before !== session.sessionId || workspaceChanged) && session.sessionId) next = draftForTabs(draftFor(next, session.sessionId));
+      // Only a conversation that stayed live goes on with its side question. Reopened by another engine, nobody answers it any more.
+      const panel = before !== session.sessionId && session.sessionId !== state.warmReplaySessionId ? btwPanel(next) : undefined;
+      if (panel) next = withBtw(next, interruptBtw(panel, makeTranslate(state.locale)('error.hostUnavailable')));
       // omp continues in another session (restart, `/new`): mark the boundary, what is above is not part of its context.
       if (restarted && state.items.length > 0 && state.items[state.items.length - 1]!.kind !== 'sessionReset') {
         return withItem(next, (key) => ({ kind: 'sessionReset', key }));
@@ -1436,39 +1475,50 @@ function applyHost(state: AppState, msg: Exclude<HostMessage, { type: 'chat/assi
     }
 
     case 'btw/reply': {
-      const panel = state.btw;
-      if (!panel || panel.pending?.requestId !== msg.payload.requestId) return state;
-      if (!msg.payload.ok) return { ...state, btw: { ...panel, pending: undefined, error: typeof msg.payload.error === 'string' && msg.payload.error ? msg.payload.error : 'error' } };
-      const record = btwRecord(msg.payload.record);
-      // Frames for this question may already have arrived: the reply only fills in what they have not.
+      // A question the host refused because the conversation had just changed is answered while the other one shows.
+      const owner = [...state.btwPanels].find(([, panel]) => panel.pending?.requestId === msg.payload.requestId);
+      if (!owner) return state;
+      const [id, panel] = owner;
+      if (!msg.payload.ok) return withBtw(state, { ...panel, pending: undefined, error: typeof msg.payload.error === 'string' && msg.payload.error ? msg.payload.error : 'error' }, id);
+      const replied = btwRecord(msg.payload.record);
+      // The reply holds the record as it started; its frames may already be further. A reply without one names the only record seen.
+      const seen = panel.pending!.seen ?? {};
+      const candidates = Object.values(seen);
+      const record = replied ? seen[replied.id] ?? replied : candidates.length === 1 ? candidates[0] : undefined;
+      // Frames of a follow-up may already have arrived: the reply only fills in what they have not.
       const adopt = record && (panel.topicId === undefined || (panel.topicId === record.id && btwTurns(record).length > btwTurns(panel.record).length));
-      return { ...state, btw: { ...panel, pending: undefined, error: undefined, ...(adopt ? { topicId: record.id, record } : {}) } };
+      return withBtw(state, { ...panel, pending: undefined, error: undefined, ...(adopt ? { topicId: record.id, record } : {}) }, id);
     }
 
     case 'btw/record': {
-      const panel = state.btw;
+      const panel = btwPanel(state);
       const record = btwRecord(msg.payload?.record);
       if (!panel || !record) return state;
-      // The started record comes before the reply: a new topic is recognised by its question.
-      const started = panel.topicId === undefined && panel.pending !== undefined && !record.followUps?.length && record.question.trim() === panel.pending.question.trim();
-      if (!started && record.id !== panel.topicId) return state;
-      const latest = btwTurns(record).at(-1);
-      const answered = panel.pending !== undefined && latest?.question.trim() === panel.pending.question.trim();
-      return { ...state, btw: { ...panel, topicId: record.id, record, ...(answered ? { pending: undefined, error: undefined } : {}) } };
+      // A new topic's frames come before its reply, which alone says which record is this question's.
+      if (panel.topicId === undefined) {
+        const { pending } = panel;
+        if (!pending || record.followUps?.length || record.question.trim() !== pending.question.trim()) return state;
+        return withBtw(state, { ...panel, pending: { ...pending, seen: { ...pending.seen, [record.id]: record } } });
+      }
+      if (record.id !== panel.topicId) return state;
+      const turns = btwTurns(record);
+      const answered = panel.pending !== undefined && turns.length > (panel.pending.after ?? 0) && turns.at(-1)!.question.trim() === panel.pending.question.trim();
+      // A restored turn can arrive while still running. Replaying the same turn must not clear a later refusal.
+      const progressed = !panel.pending && panel.error !== undefined && turns.length > btwTurns(panel.record).length;
+      return withBtw(state, { ...panel, record, ...(answered || progressed ? { pending: undefined, error: undefined } : {}) });
     }
 
     case 'btw/delta': {
-      const panel = state.btw;
+      const panel = btwPanel(state);
       const { recordId, delta } = msg.payload ?? {};
-      if (!panel?.record || recordId !== panel.topicId || typeof delta !== 'string' || !delta) return state;
-      const record = panel.record;
-      const followUps = record.followUps ?? [];
-      const last = followUps.at(-1);
-      if ((last ?? record).status !== 'running') return state;
-      const next: BtwRecord = last
-        ? { ...record, followUps: [...followUps.slice(0, -1), { ...last, answer: last.answer + delta }] }
-        : { ...record, answer: record.answer + delta };
-      return { ...state, btw: { ...panel, record: next } };
+      if (!panel || typeof recordId !== 'string' || typeof delta !== 'string' || !delta) return state;
+      if (panel.topicId === undefined) {
+        const candidate = panel.pending?.seen?.[recordId];
+        const next = candidate && appendBtwAnswer(candidate, delta);
+        return next ? withBtw(state, { ...panel, pending: { ...panel.pending!, seen: { ...panel.pending!.seen, [recordId]: next } } }) : state;
+      }
+      const next = recordId === panel.topicId && panel.record && appendBtwAnswer(panel.record, delta);
+      return next ? withBtw(state, { ...panel, record: next }) : state;
     }
 
     case 'ultra/workerUpdate': return updateUltraWorker(state, msg.payload, at);
@@ -1864,7 +1914,7 @@ export function reducer(state: AppState, action: Action): AppState {
       const item: UserItem = { kind: 'user', key: `u:${action.id}`, clientMessageId: action.id, timestamp: action.at, text: action.text, target: action.target,
         originTab: state.composerTab, attachments: action.attachments, requestFiles: action.requestFiles, editorSnapshot: action.editorSnapshot,
         basket: action.clearDraft && state.composer.attachments.some(file => file.inlineOnly) ? state.composer.attachments : undefined,
-        readOnly: action.readOnly };
+        noEditorContext: action.clearDraft ? state.composer.noEditorContext : undefined, readOnly: action.readOnly };
       // A message sent from an idle page starts a new turn; one sent during a running turn (a race) must not downgrade it.
       const idle = state.phase === 'idle';
       return {
@@ -1891,17 +1941,23 @@ export function reducer(state: AppState, action: Action): AppState {
     case 'selectTarget':
       return { ...state, composer: { ...state.composer, selectedTarget: action.target } };
 
-    case 'btwOpen':
-      return { ...state, btw: { sessionId: action.sessionId, pending: action.pending } };
+    case 'btwOpen': {
+      const replaced = btwPanel(state);
+      return withBtw(state, { pending: action.pending, draft: replaced?.draft });
+    }
 
-    case 'btwAsk':
-      return state.btw ? { ...state, btw: { ...state.btw, error: undefined, pending: { requestId: action.requestId, question: action.question } } } : state;
+    case 'btwAsk': {
+      const panel = btwPanel(state);
+      return panel ? withBtw(state, { ...panel, error: undefined, draft: undefined, pending: { requestId: action.requestId, question: action.question, after: btwTurns(panel.record).length } }) : state;
+    }
 
-    case 'btwFailed':
-      return state.btw?.pending?.requestId === action.requestId ? { ...state, btw: { ...state.btw, pending: undefined, error: action.message } } : state;
+    case 'btwDraft': {
+      const panel = btwPanel(state);
+      return panel ? withBtw(state, { ...panel, draft: action.text }) : state;
+    }
 
     case 'btwClose':
-      return state.btw ? { ...state, btw: null } : state;
+      return btwPanel(state) ? withBtw(state, undefined) : state;
 
     case 'composerEdit':
     case 'composerInput':
@@ -1961,8 +2017,7 @@ export function reducer(state: AppState, action: Action): AppState {
     case 'requestFilesSet':
       return { ...state, composer: { ...state.composer, requestFiles: action.files.length ? action.files : undefined,
         readOnly: (action.readOnly ?? state.composer.readOnly) || undefined,
-        editorSnapshot: action.files.length ? undefined : state.composer.editorSnapshot },
-        ...(action.files.length ? { includeEditorContext: false, contextChosen: true } : {}) };
+        editorSnapshot: action.files.length ? undefined : state.composer.editorSnapshot } };
 
     case 'attachmentReorder': {
       const current = state.composer.attachments;
@@ -2047,9 +2102,13 @@ export function reducer(state: AppState, action: Action): AppState {
           : payload.requestFiles;
         next = reducer(next, { type: 'requestFilesSet', files });
       }
+      else if (payload.editorSnapshot) {
+        // Goes with this message only: the editor context switch keeps the user's choice.
+        next.composer = { ...next.composer, requestFiles: undefined, editorSnapshot: payload.editorSnapshot };
+      }
       else if (payload.includeEditorContext) {
         next = reducer(next, { type: 'setIncludeEditorContext', value: true });
-        next.composer = { ...next.composer, editorSnapshot: payload.editorSnapshot };
+        next.composer = { ...next.composer, editorSnapshot: undefined };
       }
       if (payload.target || payload.pickTarget) next.composer = { ...next.composer, selectedTarget: action.target };
       if (payload.text) {
@@ -2092,7 +2151,7 @@ export function reducer(state: AppState, action: Action): AppState {
 
     case 'setIncludeEditorContext':
       return { ...state, includeEditorContext: action.value, contextChosen: true,
-        composer: action.value && state.composer.requestFiles?.length ? { ...state.composer, requestFiles: undefined }
-          : !action.value && state.composer.editorSnapshot ? { ...state.composer, editorSnapshot: undefined } : state.composer };
+        composer: action.value ? { ...state.composer, requestFiles: undefined, noEditorContext: undefined }
+          : state.composer.editorSnapshot ? { ...state.composer, editorSnapshot: undefined } : state.composer };
   }
 }

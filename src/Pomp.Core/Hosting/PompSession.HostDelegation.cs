@@ -308,7 +308,8 @@ namespace Pomp.Hosting
                 using var worktree = isolated && pipelineRoot == null ? await AgentClients.AcpWorktree.CreateAsync(root, stop).ConfigureAwait(false) : null;
                 var workRoot = pipelineRoot ?? worktree?.WorkingDirectory;
                 output = AgentRoster.IsAcpWorkerModel(worker.Model)
-                    ? await RunAcpWorkerAsync(root, worker.Role, worker.Model.Substring(AcpRolePrefix.Length), worker.Thinking, body, Progress, stop, blockSubagents: blockSubagents, workRoot: workRoot, exactThinking: worker.ExactThinking, stream: stream, readOnly: readOnly).ConfigureAwait(false)
+                    // An Ultra task runs in its slot alone: the CLI's own subagents would be other models.
+                    ? await RunAcpWorkerAsync(root, worker.Role, worker.Model.Substring(AcpRolePrefix.Length), worker.Thinking, body, Progress, stop, blockSubagents: blockSubagents || job.WorkerIndex >= 0, workRoot: workRoot, exactThinking: worker.ExactThinking, stream: stream, readOnly: readOnly).ConfigureAwait(false)
                     : await RunNativeWorkerAsync(root, worker.Role, worker.Model, worker.Thinking, body, Progress, stop, workRoot: workRoot, stream: stream, seat: seat, readOnly: readOnly, exactThinking: worker.ExactThinking).ConfigureAwait(false);
                 if (worktree != null)
                 {
@@ -345,9 +346,9 @@ namespace Pomp.Hosting
             finally { job.Completion.TrySetResult(result); }
         }
 
-        private static List<string>? ReadDelegatedTasks(JObject args, int maxParallel, bool withRoles = false)
+        private static List<string>? ReadDelegatedTasks(JObject args, int maxParallel)
         {
-            if (args.Count != (withRoles ? 2 : 1) || args["tasks"] is not JArray tasks || tasks.Count < 1 || tasks.Count > maxParallel ||
+            if (args.Count != 1 || args["tasks"] is not JArray tasks || tasks.Count < 1 || tasks.Count > maxParallel ||
                 tasks.Any(t => t.Type != JTokenType.String || string.IsNullOrWhiteSpace((string?)t) || ((string)t!).Length > HostControlTools.TaskChars) ||
                 tasks.Values<string>().Distinct(StringComparer.Ordinal).Count() != tasks.Count) return null;
             return tasks.Select(t => (string)t!).ToList();
@@ -420,7 +421,7 @@ namespace Pomp.Hosting
         }
 
         private TurnState? UltraTurnLocked(object? origin) =>
-            _hostMode?.Mode == "ultra" && CanUseHostUltraLocked() && ActiveNativeTurnLocked(origin) is { Team: null } turn ? turn : null;
+            _hostMode?.HasUltra == true && CanUseHostUltraLocked() && ActiveNativeTurnLocked(origin) is { Team: null } turn ? turn : null;
 
         private async Task<HostToolResult> HandleNativeDelegationAsync(HostToolInvocation call, CancellationToken token)
         {
@@ -438,12 +439,8 @@ namespace Pomp.Hosting
                 return await WaitWorkerAsync(selected, call.ToolName == HostControlTools.TaskCancel, token).ConfigureAwait(false);
             }
 
-            var requested = args["roles"] as JArray;
             const int maxBatch = PompModePolicy.MaxUltraWorkersLimit;
-            if (ReadDelegatedTasks(args, maxBatch, requested != null) is not { } tasks) return DelegationArgumentError(maxBatch);
-            if (requested != null && (requested.Count != tasks.Count ||
-                requested.Any(r => r.Type != JTokenType.String || !AgentRoster.IsValidName((string)r!))))
-                return HostToolResult.Error("Supply one registered role name per assignment.");
+            if (ReadDelegatedTasks(args, maxBatch) is not { } tasks) return DelegationArgumentError(maxBatch);
             RefuseInReviewOnlyWorkspace();
             TurnState turn;
             SemaphoreSlim admission;
@@ -476,9 +473,9 @@ namespace Pomp.Hosting
                 var workers = new WorkerAssignment[tasks.Count];
                 for (var i = 0; i < tasks.Count; i++)
                 {
+                    // The slot alone decides who works: an agent the user did not pick never runs.
                     var slot = slots[(start + i) % slots.Count];
-                    var selected = requested == null ? "pomp" : (string)requested[i]!;
-                    workers[i] = ResolveHostWorker(slot.Worker, slot.Thinking, roles, selected);
+                    workers[i] = ResolveHostWorker(slot.Worker, slot.Thinking, roles, "pomp");
                 }
                 if (await ApproveHostAssignmentsAsync(call, turn, workers.Select(w => w.Name).ToArray(), tasks, pending.Token).ConfigureAwait(false) is string refusal)
                     return HostToolResult.Error(refusal);
@@ -525,10 +522,9 @@ namespace Pomp.Hosting
         private WorkerAssignment ResolveHostWorker(string? selector, string? thinking, IReadOnlyList<AgentRole> roles, string? automaticRole = null)
         {
             var (role, model) = ReadWorkerSelector(selector, roles);
-            if (role == null && automaticRole != null)
+            // Without a usable automatic role (the user switched it off) the worker runs on its model alone.
+            if (role == null && automaticRole != null && roles.Any(r => r.Name == automaticRole && !r.Shadowed && string.IsNullOrEmpty(r.Error)))
             {
-                if (!roles.Any(r => r.Name == automaticRole && !r.Shadowed && string.IsNullOrEmpty(r.Error)))
-                    throw new InvalidOperationException("Unknown role '" + automaticRole + "': no usable role with this name is registered.");
                 var selected = ReadWorkerSelector("agent:" + automaticRole, roles);
                 role = selected.Role!;
                 if (model == null) model = selected.Model;

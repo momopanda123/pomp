@@ -34,19 +34,51 @@ namespace Pomp.Hosting
                     break;
                 case UiMessageTypes.SetupCommand:
                     var setup = message.Payload ?? new JObject();
+                    var setupAction = setup.GetString("action");
+                    var antigravity = setup.GetString("provider") == AcpCatalog.Provider;
+                    bool serialize, switching;
                     // Serialize a change of chat recipient with admission, not with login or catalog discovery.
-                    if (setup.GetString("action") is "setModel" or "setThinking" &&
-                        (IsAcp || AcpSelected || setup.GetString("provider") == AcpCatalog.Provider))
+                    lock (_stateLock)
                     {
-                        _commands.Enqueue(() =>
+                        serialize = setupAction is "setModel" or "setThinking" && (IsAcp || AcpSelected || _pendingModelSwitches > 0 || antigravity);
+                        switching = serialize && setupAction == "setModel";
+                        if (switching) { _pendingModelSwitches++; _pendingModelAntigravity = antigravity; }
+                    }
+                    if (serialize)
+                    {
+                        _commands.Enqueue(async () =>
                         {
-                            bool busy;
-                            lock (_stateLock) busy = ModeBusyLocked();
-                            if (!busy) return _providerSetup.HandleAsync(setup);
-                            _providerSetup.Publish(setup.GetString("requestId"), ModeBusyMessage);
-                            return Task.CompletedTask;
+                            var decremented = false;
+                            void EndSwitch()
+                            {
+                                if (!switching) return;
+                                lock (_stateLock)
+                                {
+                                    if (decremented) return;
+                                    decremented = true;
+                                    _pendingModelSwitches--;
+                                }
+                            }
+                            try
+                            {
+                                bool busy;
+                                string? lostAcp = null;
+                                if (switching) busy = ModelSwitchBusy();
+                                else lock (_stateLock)
+                                {
+                                    busy = ModeBusyLocked();
+                                    if ((IsAcp || AcpSelected) && _acpClient == null) lostAcp = AcpSignedOut;
+                                }
+                                // Release _pendingModelSwitches before SetupState reaches the page so immediate follow-ups see the settled state.
+                                if (lostAcp != null) { EndSwitch(); _providerSetup.Publish(setup.GetString("requestId"), lostAcp); }
+                                else if (!busy) await _providerSetup.HandleAsync(setup, EndSwitch).ConfigureAwait(false);
+                                else { EndSwitch(); _providerSetup.Publish(setup.GetString("requestId"), ModeBusyMessage); }
+                            }
+                            finally { EndSwitch(); }
                         });
                     }
+                    else if (setupAction == "setModel" && _goalRunner.IsExecuting)
+                        _providerSetup.Publish(setup.GetString("requestId"), ModeBusyMessage);
                     else _providerSetup.HandleAsync(setup).Forget(_logger, "engine setup");
                     break;
                 case GoalCommandMessage:
@@ -55,7 +87,8 @@ namespace Pomp.Hosting
                     lock (_stateLock)
                     {
                         var goalGeneration = _chatStopGeneration;
-                        _commands.Enqueue(() => HandleGoalAsync(goal, goalGeneration));
+                        var goalRecipient = RecipientLocked();
+                        _commands.Enqueue(() => HandleGoalAsync(goal, goalGeneration, goalRecipient));
                     }
                     break;
                 case CodeSearchTool.CommandMessage:
@@ -118,7 +151,9 @@ namespace Pomp.Hosting
                     RunPlanCommandAsync(message, reply => _ui.Post(reply.Type, reply.Payload, UiDelivery.State)).Forget(_logger, "plan action");
                     break;
                 case UiMessageTypes.ChatQueue:
-                    _commands.Enqueue(() => HandleQueueAsync(message.Payload ?? new JObject()));
+                    Recipient queueRecipient;
+                    lock (_stateLock) queueRecipient = RecipientLocked();
+                    _commands.Enqueue(() => HandleQueueAsync(message.Payload ?? new JObject(), queueRecipient));
                     break;
                 case UiMessageTypes.AgentPlan:
                     // On the chat queue: no prompt can be admitted between the idle check and the engine edit.
@@ -165,7 +200,9 @@ namespace Pomp.Hosting
                     Task.Run(() => HandleAgentHooksAsync(hooks)).Forget(_logger, "event rules");
                     break;
                 case UiMessageTypes.AgentsHistory:
-                    _commands.Enqueue(() => HandleRunHistoryAsync(message.Payload ?? new JObject()));
+                    Recipient rerunRecipient;
+                    lock (_stateLock) rerunRecipient = RecipientLocked();
+                    _commands.Enqueue(() => HandleRunHistoryAsync(message.Payload ?? new JObject(), rerunRecipient));
                     break;
                 case UiMessageTypes.AgentsCommand:
                     HandleAgentsCommandAsync(message.Payload ?? new JObject()).Forget(_logger, "agents");
@@ -186,7 +223,9 @@ namespace Pomp.Hosting
                     _backgroundAgents.HandleAsync(message.Payload ?? new JObject()).Forget(_logger, "background control");
                     break;
                 case "feedback/command":
-                    _commands.Enqueue(() => HandleFeedbackAsync(message.Payload ?? new JObject()));
+                    Recipient feedbackRecipient;
+                    lock (_stateLock) feedbackRecipient = RecipientLocked();
+                    _commands.Enqueue(() => HandleFeedbackAsync(message.Payload ?? new JObject(), feedbackRecipient));
                     break;
                 case "feedback/image":
                     HandleFeedbackImageAsync(message.Payload ?? new JObject()).Forget(_logger, "feedback image");
@@ -286,14 +325,22 @@ namespace Pomp.Hosting
                     Code = "queue_rejected", ClientMessageId = message.Payload.GetString("clientMessageId"), Retryable = false,
                     Message = PompLanguage.Pick("메시지 또는 요청 범위 형식이 올바르지 않아요.", "The message or request scope has an invalid format."),
                 }, UiDelivery.State);
+                // A one-shot Persistent was selected for this message only.
+                if (message.Payload?["restoreMode"] is { Type: not JTokenType.Null }) _commands.Enqueue(RestoreUnusedModeAsync);
                 return null;
             }
         }
 
+        // Another tab's conversation or a subagent answers it: this conversation's chat model has no say.
+        private bool AnswersHere(ChatSendPayload send, InboundRelay? relay) =>
+            string.IsNullOrWhiteSpace(send.AgentInstance) && (relay != null || RelayTarget(send) == null);
+
         /// <summary><paramref name="relay"/>: the message came from another conversation (<see cref="AcceptRelay"/>); its admission is reported to it.</summary>
         private void QueueChatInput(ChatSendPayload send, bool steer, InboundRelay? relay = null, string? selectedSession = null)
         {
-            // Start capture on receipt, before other commands or a busy turn can change the active document.
+            // Neither editor capture nor the serial command queue may change the recipient.
+            Recipient recipient;
+            lock (_stateLock) recipient = RecipientLocked();
             var capture = CaptureSendContextAsync(send, _disposeCts.Token);
             lock (_stateLock)
             {
@@ -305,6 +352,7 @@ namespace Pomp.Hosting
                 ++_admittingChat;
                 _commands.Enqueue(async () =>
                 {
+                    var refused = true;
                     try
                     {
                         try { await capture.ConfigureAwait(false); }
@@ -314,18 +362,33 @@ namespace Pomp.Hosting
                             return;
                         }
                         bool changed;
+                        string? lost;
                         lock (_stateLock)
+                        {
                             changed = session != _info.SessionId || !ReferenceEquals(connection, _epochConnection)
                                 || ((IsAcp || connection != null) && epoch.IsCancellationRequested);
+                            lost = LostRecipientLocked(recipient);
+                        }
                         if (changed) { RejectChangedConversation(send.ClientMessageId, relay); return; }
-                        if (steer) await HandleChatSteerAsync(send, generation).ConfigureAwait(false);
-                        else if (send.RestoreMode != null && relay == null) await SendOneShotAsync(send, generation, session, wasBusy).ConfigureAwait(false);
-                        else await HandleChatSendAsync(send, generation, expectedSession: session, forceQueue: wasBusy, relay: relay).ConfigureAwait(false);
+                        if (lost != null && AnswersHere(send, relay)) { RejectChatInput(send.ClientMessageId, lost, relay); return; }
+                        if (steer)
+                        {
+                            await HandleChatSteerAsync(send, generation, recipient).ConfigureAwait(false);
+                            return;
+                        }
+                        refused = false;
+                        if (send.RestoreMode != null && relay == null) await SendOneShotAsync(send, generation, session, wasBusy, recipient).ConfigureAwait(false);
+                        else await HandleChatSendAsync(send, generation, recipient, expectedSession: session, forceQueue: wasBusy, relay: relay).ConfigureAwait(false);
                     }
                     finally
                     {
-                        lock (_stateLock) --_admittingChat;
-                        if (relay != null) SettleRelayAdmission(relay);
+                        // A one-shot Persistent refused before SendOneShotAsync, which restores the earlier mode itself.
+                        try { if (refused && send.RestoreMode != null && relay == null) await RestoreUnusedModeAsync().ConfigureAwait(false); }
+                        finally
+                        {
+                            lock (_stateLock) --_admittingChat;
+                            if (relay != null) SettleRelayAdmission(relay);
+                        }
                     }
                 });
             }
@@ -463,19 +526,19 @@ namespace Pomp.Hosting
 
         /// <summary>
         /// chat/send: (editor context + attachments +) text → <c>prompt</c>; the turn ends with <c>prompt_result</c>. A send that skips the
-        /// queue (<paramref name="bypassQueue"/>) is refused while the run is busy; only the queue's own item, or with
-        /// <paramref name="queueFirstWhenBusy"/> the queue's "send now", waits in the queue instead. A message for another agent or team
-        /// is not this conversation's: it goes to that partner's tab (<see cref="RelayOut"/>) before any queue or turn of this one.
+        /// queue (<paramref name="bypassQueue"/>) is refused while the run is busy; only the queue's own item waits in the queue instead.
+        /// A message for another agent or team is not this conversation's: it goes to that partner's tab (<see cref="RelayOut"/>) before
+        /// any queue or turn of this one.
         /// <paramref name="relay"/>: the message came from another conversation and its queue item and turn carry that.
         /// </summary>
-        private async Task<bool> HandleChatSendAsync(ChatSendPayload send, long generation, CancellationToken requestToken = default, string? expectedSession = null, bool bypassQueue = false, ConversationPartnerPayload? capturedPartner = null, string? queuedItemId = null, bool forceQueue = false, string? engineText = null, bool queueFirstWhenBusy = false, InboundRelay? relay = null, StoredPrompt? replay = null, bool acceptQueued = false)
+        /// <param name="sendNow">The queue's "send now": it goes although the queue is paused.</param>
+        private async Task<bool> HandleChatSendAsync(ChatSendPayload send, long generation, Recipient recipient, CancellationToken requestToken = default, string? expectedSession = null, bool bypassQueue = false, ConversationPartnerPayload? capturedPartner = null, string? queuedItemId = null, bool forceQueue = false, string? engineText = null, InboundRelay? relay = null, StoredPrompt? replay = null, bool acceptQueued = false, bool sendNow = false)
         {
             if (requestToken.IsCancellationRequested) return false;
             if (HasWorkInput(send))
             {
                 try
                 {
-                    if (engineText != null) throw new InvalidOperationException("Scoped requests cannot override an internal command.");
                     string? owner;
                     lock (_stateLock) owner = _info.SessionId;
                     if (expectedSession != null && expectedSession != owner) throw StaleBubble();
@@ -502,13 +565,18 @@ namespace Pomp.Hosting
             }
 
             bool conversationChanged;
+            string? lost;
             lock (_stateLock)
             {
                 expectedSession ??= _info.SessionId;
                 conversationChanged = expectedSession != _info.SessionId || _oneShotRestore != send.RestoreMode;
+                lost = LostRecipientLocked(recipient);
+                // The choice it waited for has been applied: from here on it is an ordinary input for that model.
+                recipient = recipient.Settled;
             }
             var restoreMode = send.RestoreMode;
             if (conversationChanged) { RejectChangedConversation(send.ClientMessageId, relay, queuedItemId); return false; }
+            if (lost != null && AnswersHere(send, relay)) { RejectChatInput(send.ClientMessageId, lost, relay, queuedItemId); return false; }
             send = CopySend(send);
             if (relay == null && RelayTarget(send) is ConversationPartnerPayload foreign) return RelayOut(send, foreign, queuedItemId);
             if (!string.IsNullOrWhiteSpace(send.AgentInstance))
@@ -519,7 +587,7 @@ namespace Pomp.Hosting
                     lock (_stateLock)
                     {
                         var item = _chatQueue.FirstOrDefault(q => q.Id == queuedItemId);
-                        if (item == null || _queuePaused || generation != _chatStopGeneration || _queueSession != _info.SessionId
+                        if (item == null || (_queuePaused && !sendNow) || generation != _chatStopGeneration || _queueSession != _info.SessionId
                             || ChatRunBusyLocked() || _bridge.State != BridgeState.Running || _sessionSwitchUncertain) return false;
                         direct = item;
                         _chatQueue.Remove(item);
@@ -535,7 +603,10 @@ namespace Pomp.Hosting
             try
             {
                 lock (_stateLock)
-                    if (!bypassQueue && (forceQueue || ChatRunBusyLocked() || _chatQueue.Count > 0 || generation != _chatStopGeneration)) queued = EnqueueChatLocked(send, partner, generation, relay: relay);
+                {
+                    if (LostRecipientLocked(recipient) is string gone) throw new InvalidOperationException(gone);
+                    if (!bypassQueue && (forceQueue || ChatRunBusyLocked() || _chatQueue.Count > 0 || generation != _chatStopGeneration)) queued = EnqueueChatLocked(send, partner, generation, recipient, relay: relay);
+                }
             }
             catch (Exception ex)
             {
@@ -582,10 +653,11 @@ namespace Pomp.Hosting
             {
                 lock (_stateLock)
                 {
+                    if (LostRecipientLocked(recipient) is string gone) throw new InvalidOperationException(gone);
                     if (queuedItemId != null)
                     {
                         var item = _chatQueue.FirstOrDefault(q => q.Id == queuedItemId);
-                        if (item == null || _queuePaused || generation != _chatStopGeneration || _queueSession != _info.SessionId || ChatRunBusyLocked() || ChatBridgeState != BridgeState.Running || _sessionSwitchUncertain) return false;
+                        if (item == null || (_queuePaused && !sendNow) || generation != _chatStopGeneration || _queueSession != _info.SessionId || ChatRunBusyLocked() || ChatBridgeState != BridgeState.Running || _sessionSwitchUncertain) return false;
                         turn.Reserved = item;
                         _chatQueue.Remove(item);
                     }
@@ -596,10 +668,8 @@ namespace Pomp.Hosting
                     {
                         // A host send that skips the queue (a goal run's start or follow-up) is refused, never parked to run later.
                         if (restoreMode != null) throw new InvalidOperationException(ModeBusyMessage);
-                        if (bypassQueue && queuedItemId == null && !queueFirstWhenBusy) return false;
-                        queued = EnqueueChatLocked(send, partner, generation, allowResume: !stopped, relay: relay);
-                        // The queue's "send now" keeps its priority: it goes out first once the engine has settled.
-                        if (queueFirstWhenBusy) { _chatQueue.Remove(queued); _chatQueue.Insert(0, queued); }
+                        if (bypassQueue && queuedItemId == null) return false;
+                        queued = EnqueueChatLocked(send, partner, generation, recipient, allowResume: !stopped, relay: relay);
                     }
                     else
                     {
@@ -684,6 +754,8 @@ namespace Pomp.Hosting
             }
             if (relay != null) PublishInboundRelays();
 
+            string? body = null;
+            var acpBegun = false;
             try
             {
                 if (partnerError != null) throw partnerError;
@@ -696,15 +768,7 @@ namespace Pomp.Hosting
                 }
 
                 sending.Token.ThrowIfCancellationRequested();
-                // Computer use is switched by the page (computer/set), never by a typed command the host would not see.
-                RefuseComputerCommand(text);
-
-                // engineText: the host's own commands (a goal run) say exactly what the engine gets; the bubble keeps what the user typed.
-                if (send.Team != null && engineText == null && replay == null) send.ExpectedCommand ??= CurrentSlashAction(text);
-                var body = replay?.Text ?? engineText ?? await ComposeMessageAsync(editorContext?.Text, text, attachments, sending.Token, send.RequestFiles, expectedCommand: send.ExpectedCommand).ConfigureAwait(false);
-                if (send.ReadOnly && replay == null) body = PromptDisplay.ReadOnlyRequest(body);
-                sending.Token.ThrowIfCancellationRequested();
-                ValidateChatTarget(send);
+                body = await ComposeRequestAsync(send, editorContext?.Text, attachments, engineText, replay, sending.Token).ConfigureAwait(false);
                 // A queued turn may beat the idle notification that retries a deferred server edit.
                 if (LocalServersSyncPending && !AcpSelected)
                 {
@@ -715,8 +779,14 @@ namespace Pomp.Hosting
                 var selectionText = replay == null && engineText == null && send.ExpectedCommand == null ? text : null;
                 await PrepareTurnContextAsync(promptId, selectionText, attachments, started.EditorContext?.Path, started.RequestFiles, sending.Token).ConfigureAwait(false);
                 sending.Token.ThrowIfCancellationRequested();
-                var useAcp = IsAcp || (AcpSelected && send.ExpectedCommand == null);
-                if (replay != null && (useAcp != (replay.Acp != null) || (useAcp && !ReferenceEquals(replay.Acp, _acpClient)))) throw StaleBubble();
+                bool useAcp;
+                lock (_stateLock)
+                {
+                    // Sign-out can clear the selection while the editor or knowledge lookup is still pending.
+                    // Never let that change the recipient to the native model.
+                    if (LostRecipientLocked(recipient) is string gone) throw new InvalidOperationException(gone);
+                    useAcp = AcpAnswers(send, replay);
+                }
                 if (useAcp)
                 {
                     turn.Acp = true;
@@ -725,10 +795,19 @@ namespace Pomp.Hosting
                     sending.Token.ThrowIfCancellationRequested();
                     BeginRun(turn, send, relay);
                     turn.SubmittedText = body;
-                    BeginAcpExchange(turn, body, started.Timestamp);
-                    await StartAcpPromptAsync(turn, body, epoch, sending.Token).ConfigureAwait(false);
+                    acpBegun = true;
+                    BeginAcpExchange(turn, body, started.Timestamp, expectedSession);
+                    try { await StartAcpPromptAsync(turn, body, epoch, sending.Token).ConfigureAwait(false); }
+                    catch (Exception ex)
+                    {
+                        // Refused in the same moment, it goes back to the composer: kept as stopped too, it would be there twice.
+                        bool userStopped;
+                        lock (_stateLock) userStopped = UserStoppedLocked(turn);
+                        EndUnstartedAcpExchange(turn, stopped: ex is OperationCanceledException && (userStopped ||
+                            sending.IsCancellationRequested && !epoch.IsCancellationRequested && !_disposeCts.IsCancellationRequested));
+                        throw;
+                    }
                     turn.Reserved = null;
-                    lock (_stateLock) if (!epoch.IsCancellationRequested) _acpContext.Text = null;
                     return true;
                 }
                 CheckNativePartner();
@@ -758,7 +837,7 @@ namespace Pomp.Hosting
                 lock (_stateLock)
                 {
                     if (expectedSession != null && _info.SessionId != expectedSession) throw new InvalidOperationException(PompLanguage.Pick("보내기 전에 대화가 바뀌었어요.", "Conversation changed before dispatch."));
-                    if (restoreMode != null && (_oneShotRestore != restoreMode || _info.Mode?.Mode != "persistent")) throw new InvalidOperationException(ModeChangedMessage);
+                    if (restoreMode != null && (_oneShotRestore != restoreMode || _info.Mode?.HasPersistent != true)) throw new InvalidOperationException(ModeChangedMessage);
                     if (PersistentEndedLocked())
                         throw new InvalidOperationException(PompLanguage.Pick("Persistent를 껐다가 다시 켜세요.", "Turn Persistent off and then back on."));
                 }
@@ -807,7 +886,7 @@ namespace Pomp.Hosting
                     if (restoreMode != null) return false;
                 }
             }
-            catch (OperationCanceledException) when (epoch.IsCancellationRequested && !_disposeCts.IsCancellationRequested)
+            catch (OperationCanceledException) when (epoch.IsCancellationRequested && !_disposeCts.IsCancellationRequested && !UserStopped(turn))
             {
                 // omp ended (or was replaced) before it took the message. Usually the turn has been ended already.
                 EndTurn(
@@ -822,10 +901,13 @@ namespace Pomp.Hosting
             }
             catch (OperationCanceledException)
             {
+                if (!acpBegun && !turn.Submitted)
+                    await BeginStoppedAcpExchangeAsync(turn, send, expectedSession, body, editorContext?.Text, attachments, engineText, replay, started.Timestamp).ConfigureAwait(false);
                 bool scopedAbort; lock (_stateLock) scopedAbort = turn.ScopedAbort;
                 // A scoped Stop released the acknowledgement wait. Keep its owner until the queued abort (or prompt_result)
-                // so that it can stop this process without ever substituting the next active turn.
-                if (!scopedAbort) EndTurn(promptId, "aborted", null);
+                // so that it can stop this process without ever substituting the next active turn. One that was never sent has
+                // nothing to abort: it ends here, so that a connection lost before the stop runs cannot leave it open.
+                if (!scopedAbort || !turn.Submitted) EndStoppedTurn(turn);
             }
             catch (TimeoutException ex) when (turn.Submitted)
             {
@@ -854,6 +936,61 @@ namespace Pomp.Hosting
                 }
             }
             return accepted;
+        }
+
+        /// <summary>What the recipient of a request gets. Refuses what may not be sent.</summary>
+        /// <param name="engineText">The host's own commands (a goal run) say exactly what the engine gets; the bubble keeps what the user typed.</param>
+        private async Task<string> ComposeRequestAsync(ChatSendPayload send, string? editorContext, IReadOnlyList<string> attachments, string? engineText, StoredPrompt? replay, CancellationToken token)
+        {
+            var text = send.Text ?? string.Empty;
+            // Computer use is switched by the page (computer/set), never by a typed command the host would not see.
+            RefuseComputerCommand(text);
+            if (send.Team != null && engineText == null && replay == null) send.ExpectedCommand ??= CurrentSlashAction(text);
+            var body = replay?.Text ?? engineText ?? await ComposeMessageAsync(editorContext, text, attachments, token, send.RequestFiles, expectedCommand: send.ExpectedCommand).ConfigureAwait(false);
+            if (send.ReadOnly && replay == null) body = PromptDisplay.ReadOnlyRequest(body);
+            token.ThrowIfCancellationRequested();
+            ValidateChatTarget(send);
+            return body;
+        }
+
+        /// <summary>Whether Antigravity answers a composed request, not omp.</summary>
+        private bool AcpAnswers(ChatSendPayload send, StoredPrompt? replay)
+        {
+            // Queued under another model, perhaps: that one must not answer or act now.
+            if (replay == null && AcpSelected && send.ExpectedCommand is string engineAction && NeedsEngineModel(engineAction)) throw UnavailableAction(engineAction);
+            var useAcp = IsAcp || (AcpSelected && send.ExpectedCommand == null);
+            if (replay != null && (useAcp != (replay.Acp != null) || (useAcp && !ReferenceEquals(replay.Acp, _acpClient)))) throw StaleBubble();
+            return useAcp;
+        }
+
+        /// <summary>
+        /// A request that was stopped while it was still being put together is in the chat already: its conversation keeps it like one that was
+        /// stopped right before the CLI got it (<see cref="EndUnstartedAcpExchange"/>), so that it can be continued, reopened and told to the CLI.
+        /// Not one that omp would have answered or that would have been refused, and never in another conversation.
+        /// </summary>
+        private async Task BeginStoppedAcpExchangeAsync(TurnState turn, ChatSendPayload send, string? session, string? body, string? editorContext,
+            IReadOnlyList<string> attachments, string? engineText, StoredPrompt? replay, long? timestamp)
+        {
+            if (!IsAcp && !AcpSelected) return;
+            try
+            {
+                body ??= await ComposeRequestAsync(send, editorContext, attachments, engineText, replay, CancellationToken.None).ConfigureAwait(false);
+                if (!AcpAnswers(send, replay)) return;
+                turn.Acp = true; // omp has nothing of it to settle.
+                BeginAcpExchange(turn, body, timestamp, session);
+            }
+            catch (Exception ex) { _logger.Warn("The stopped request was not kept: " + ex.Message); }
+        }
+
+        /// <summary>The user stopped it, even if the stop has not run yet (it waits on the command queue behind the send).</summary>
+        private bool UserStoppedLocked(TurnState turn) => turn.StopRequested || turn.ScopedAbort || turn.Generation != _chatStopGeneration;
+
+        private bool UserStopped(TurnState turn) { lock (_stateLock) return UserStoppedLocked(turn); }
+
+        private void EndStoppedTurn(TurnState turn)
+        {
+            EndUnstartedAcpExchange(turn, stopped: true);
+            EndTurn(turn.PromptId, "aborted", null);
         }
 
         internal static bool HasExtensionCommand(ResponseFrame response, string name)

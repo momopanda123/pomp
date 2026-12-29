@@ -176,7 +176,7 @@ namespace Pomp.Features
         /// Each command gets one correlated snapshot; asynchronous completions (sign-in progress and result, usage) get unsolicited ones.
         /// Commands that only touch sign-in or usage state are not queued behind the others, so a prompt answer or a cancel never waits.
         /// </summary>
-        public async Task HandleAsync(JObject request)
+        public async Task HandleAsync(JObject request, Action? beforePublish = null)
         {
             var requestId = Text(request, "requestId") ?? string.Empty;
             var action = Text(request, "action");
@@ -328,8 +328,12 @@ namespace Pomp.Features
             }
             finally
             {
-                Publish(requestId, error);
-                if (entered) _commands.Release();
+                try { beforePublish?.Invoke(); }
+                finally
+                {
+                    Publish(requestId, error);
+                    if (entered) _commands.Release();
+                }
             }
             if (login != null) Task.Run(() => RunLoginAsync(login)).Forget(_logger, "provider sign-in");
             if (observe != null) ObserveConsoleLoginAsync(observe).Forget(_logger, "provider login completion");
@@ -1128,15 +1132,18 @@ namespace Pomp.Features
         // ---- models -----------------------------------------------------------------------------------------------------
 
         // A worker can use a different provider from the current chat. Do not change the chat model to discover its levels.
+        // They are what the engine lists once the model is chosen: "off" only for a model that can switch its thinking off. For the
+        // others the engine takes "off" as their lowest level, so offering it would show a setting that never applies.
         private static JArray ModelThinkingLevels(JObject model)
         {
             var levels = new JArray();
             if (model["reasoning"] is not JValue { Value: true } ||
                 model["thinking"] is not JObject thinking || thinking["efforts"] is not JArray efforts) return levels;
+            var always = thinking["requiresEffort"] is JValue { Value: true };
             foreach (var level in ThinkingAllowlist)
             {
                 if (level is "off" or "auto" || !efforts.Any(e => e.Type == JTokenType.String && (string?)e == level)) continue;
-                if (levels.Count == 0) levels.Add("off");
+                if (levels.Count == 0 && !always) levels.Add("off");
                 levels.Add(level);
             }
             return levels;
